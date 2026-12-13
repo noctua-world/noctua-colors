@@ -16,27 +16,35 @@
 //! changed — and every unit cargo reports, a fresh one too, is named by the
 //! path it reports: a unit's own directory, an uplifted file by the unit whose
 //! output of the same name is that file, a build script's run by its
-//! `OUT_DIR`. What cargo reports and nothing places — a page of documentation
-//! among them, which no step of this tool builds — is a refusal, never a
-//! guess. The units are written down under the build directory, one record
-//! per verb: `check`'s, and `build`'s, whose playground `check` does not build
-//! again. A `check --colors-only` writes nothing down and sweeps nothing,
-//! because it runs a part of the gate.
+//! `OUT_DIR`. **Cargo's two directories are read apart**, as `cargo metadata`
+//! names them for each cargo asked: its units are in the build directory,
+//! which `build.build-dir` moves, and what it uplifts under the name it was
+//! asked for is in the target directory. What cargo reports and nothing places
+//! — a page of documentation among them, which no step of this tool builds —
+//! is a refusal, never a guess. The units are written down in this
+//! workspace's build directory with the build directories they are in, one
+//! record per verb and workspace: `check`'s, and `build`'s, whose playground
+//! `check` does not build again. A `check --colors-only` writes nothing down
+//! and sweeps nothing, because it runs a part of the gate.
 //!
-//! **Everything else in a profile's directory of units goes**, after a full
-//! `check` passes: a unit no record names, a unit whose fingerprint names
-//! another compiler than the records' even where a record names it, the layout
-//! cargo wrote before units had directories of their own (`deps`,
-//! `.fingerprint`, and a build script's `<package>-<hash>`), and an
+//! **Everything else in those build directories' profiles goes**, after a
+//! full `check` passes: a unit no record names — this workspace's, or another
+//! one's that shares the directory and wrote its own — a unit whose
+//! fingerprint names another compiler than the records' even where a record
+//! names it, the layout cargo wrote before units had directories of their own
+//! (`deps`, `.fingerprint`, and a build script's `<package>-<hash>`), and an
 //! incremental crate directory whose last session began within [`THE_WINDOW`]
 //! after a unit of the same crate name was started, where that unit is not
-//! kept — or after none. The sweep holds cargo's locks on each directory it
-//! removes from, in the order cargo takes them, so it never removes what a
-//! cargo running beside it is writing. `cargo xtask build --sweep` is the
-//! sweep alone.
+//! kept — or after none. A profile is one of the build directory's own, or one
+//! under a directory of it named after a target; **another tool's build
+//! directory nested inside** — an editor's, where `cargo.targetDir` puts it —
+//! is neither, and is left alone. The sweep holds cargo's locks on each
+//! directory it removes from, in the order cargo takes them, so it never
+//! removes what a cargo running beside it is writing. And
+//! `cargo xtask build --sweep` is the sweep alone.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -101,6 +109,9 @@ const THE_WINDOW: Duration = Duration::from_secs(60);
 /// Where the records of what each build uses are kept, inside the build
 /// directory, so `cargo clean` forgets them with what they name.
 const RECORDS: &str = "nc-built";
+
+/// What `cargo metadata` is asked, for where a cargo builds.
+const METADATA: [&str; 4] = ["metadata", "--format-version", "1", "--no-deps"];
 
 /// The arguments that ask `args` again for what it builds, and report it.
 ///
@@ -194,57 +205,113 @@ fn package_of(id: &str) -> Option<&str> {
 }
 
 /// Whether two paths are one file: a link of one inode where the system says
-/// so, its length and its time where it does not.
+/// so, its length and its time where it does not, and otherwise the same
+/// bytes.
+///
+/// **The bytes, for a copy**: cargo links what it uplifts where it can and
+/// copies it where it cannot — measured, a build directory on another file
+/// system than the target directory's gave a binary of one link and another
+/// inode.
 fn the_same_file(one: &Path, other: &Path) -> bool {
-    let (Ok(one), Ok(other)) = (std::fs::metadata(one), std::fs::metadata(other)) else {
+    let (Ok(first), Ok(second)) = (std::fs::metadata(one), std::fs::metadata(other)) else {
         return false;
     };
+    if first.len() != second.len() {
+        return false;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        one.dev() == other.dev() && one.ino() == other.ino()
+        if first.dev() == second.dev() && first.ino() == second.ino() {
+            return true;
+        }
     }
     #[cfg(not(unix))]
     {
-        one.len() == other.len()
-            && one.modified().ok().is_some()
-            && one.modified().ok() == other.modified().ok()
+        if first.modified().ok().is_some() && first.modified().ok() == second.modified().ok() {
+            return true;
+        }
+    }
+    the_same_bytes(one, other)
+}
+
+/// Whether two files of one length hold the same bytes.
+fn the_same_bytes(one: &Path, other: &Path) -> bool {
+    use std::io::Read as _;
+    let (Ok(mut one), Ok(mut other)) = (std::fs::File::open(one), std::fs::File::open(other))
+    else {
+        return false;
+    };
+    let mut first = vec![0_u8; 1 << 16];
+    let mut second = vec![0_u8; 1 << 16];
+    loop {
+        let Ok(read) = one.read(&mut first) else {
+            return false;
+        };
+        if read == 0 {
+            return other.read(&mut second).is_ok_and(|more| more == 0);
+        }
+        if other.read_exact(&mut second[..read]).is_err() || first[..read] != second[..read] {
+            return false;
+        }
     }
 }
 
-/// The unit an uplifted file is a link of: in the profile directory the file
-/// sits in, the unit of `package` whose output of the same name is the same
-/// file.
+/// The profile of the build directory a file uplifted to `path` was built in:
+/// the target directory's profile the file sits in, or whose `examples` it
+/// sits in, at the same place under the build directory. An example is
+/// uplifted into its profile's `examples` and reported there alone —
+/// measured, `debug/examples/one` of a unit's `out/one`.
+fn built_in(path: &Path, at: &Directories) -> Option<PathBuf> {
+    let directory = path.parent()?.strip_prefix(&at.target).ok()?;
+    let profile = at.build.join(directory);
+    if is_a_profile(&profile) {
+        return Some(profile);
+    }
+    let profile = at.build.join(directory.parent()?);
+    (directory.file_name()? == "examples" && is_a_profile(&profile)).then_some(profile)
+}
+
+/// The units an uplifted file is of: in the build directory's profile it was
+/// built in, every unit of `package` whose output of the same name is the
+/// same file.
 ///
 /// **Or of the crate's name**: a binary's unit writes it under its crate's
 /// name, every `-` a `_`, and cargo uplifts it under the binary's —
 /// measured, `out/consumer_rust` uplifted as `consumer-rust`, and reported by
-/// that name alone.
-fn uplifted(path: &Path, package: &str) -> Option<PathBuf> {
-    let profile = path.parent()?;
-    if !is_a_profile(profile) {
-        return None;
-    }
-    let name = path.file_name()?.to_str()?;
+/// that name alone. **Every unit, not the first**: a copy is matched by its
+/// bytes, and two generations that built the same bytes are both kept rather
+/// than the wrong one guessed.
+fn uplifted(path: &Path, package: &str, at: &Directories) -> Vec<PathBuf> {
+    let Some(profile) = built_in(path, at) else {
+        return Vec::new();
+    };
+    let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return Vec::new();
+    };
     let names = [name.to_owned(), name.replace('-', "_")];
     std::fs::read_dir(profile.join("build").join(package))
-        .ok()?
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .find(|unit| {
+        .filter(|unit| {
             is_a_unit(unit)
                 && names
                     .iter()
                     .any(|name| the_same_file(&unit.join("out").join(name), path))
         })
+        .collect()
 }
 
-/// What a census found: the units the builds use, and the compiler that built
-/// them.
+/// What a census found: the units the builds use, the build directories they
+/// were built in, and the compiler that built them.
 #[derive(Debug, Default)]
 struct Found {
     /// Every unit directory a build reported.
     units: BTreeSet<PathBuf>,
+    /// The build directory of every cargo asked again.
+    directories: BTreeSet<PathBuf>,
     /// The `rustc` of their fingerprints, which they all share.
     compiler: Option<u64>,
 }
@@ -261,6 +328,7 @@ fn census(asked: &[Asked]) -> Result<Found, String> {
         let Some(again) = replayed(&one.args) else {
             continue;
         };
+        let at = where_asked(one)?;
         let words: Vec<&str> = again.iter().map(String::as_str).collect();
         // **Not through the door**, which would note the census's own cargo
         // as one more build to ask again.
@@ -283,25 +351,32 @@ fn census(asked: &[Asked]) -> Result<Found, String> {
             let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
-            placed(&message, &mut found.units)?;
+            placed(&message, &at, &mut found.units)?;
         }
+        found.directories.insert(at.build);
     }
     found.compiler = one_compiler(&found.units)?;
     Ok(found)
 }
 
-/// Files the unit `message` reports among `units`.
+/// Files the unit `message`, of a cargo that builds `at`, reports among
+/// `units`.
 ///
 /// # Errors
 ///
 /// Returns that cargo reported a unit no directory of the build is.
-fn placed(message: &serde_json::Value, units: &mut BTreeSet<PathBuf>) -> Result<(), String> {
+fn placed(
+    message: &serde_json::Value,
+    at: &Directories,
+    units: &mut BTreeSet<PathBuf>,
+) -> Result<(), String> {
     match message["reason"].as_str() {
         Some("build-script-executed") => {
-            let out = message["out_dir"].as_str().unwrap_or_default();
-            let Some(unit) = unit_of(Path::new(out)) else {
+            let out = lexical(Path::new(message["out_dir"].as_str().unwrap_or_default()));
+            let Some(unit) = unit_of(&out) else {
                 return Err(format!(
-                    "cargo ran a build script whose output directory `{out}` is no unit's"
+                    "cargo ran a build script whose output directory `{}` is no unit's",
+                    out.display()
                 ));
             };
             units.insert(unit);
@@ -318,14 +393,14 @@ fn placed(message: &serde_json::Value, units: &mut BTreeSet<PathBuf>) -> Result<
                 .flatten()
                 .chain(std::iter::once(&message["executable"]))
                 .filter_map(serde_json::Value::as_str)
-                .map(PathBuf::from)
+                .map(|path| lexical(Path::new(path)))
                 .collect();
             let mut placed_one = false;
             for path in &paths {
-                if let Some(unit) = unit_of(path).or_else(|| uplifted(path, &package)) {
-                    units.insert(unit);
-                    placed_one = true;
-                }
+                let of_it =
+                    unit_of(path).map_or_else(|| uplifted(path, &package, at), |unit| vec![unit]);
+                placed_one |= !of_it.is_empty();
+                units.extend(of_it);
             }
             if !placed_one {
                 return Err(format!(
@@ -400,102 +475,275 @@ fn started(unit: &Path) -> Option<SystemTime> {
         .ok()
 }
 
+/// What the compiler in `root` answers to `args`.
+///
+/// # Errors
+///
+/// Returns that it could not be asked.
+fn rustc(root: &Path, args: &[&str]) -> Result<String, String> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let asked = args.join(" ");
+    let output = std::process::Command::new(rustc)
+        .args(args)
+        .current_dir(root)
+        .output()
+        .map_err(|error| format!("`rustc {asked}` did not run: {error}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(format!(
+            "`rustc {asked}` refused: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
 /// What `rustc -vV` says in `root`, which is the compiler a record is of.
 ///
 /// # Errors
 ///
 /// Returns that it could not be asked.
 fn the_compiler(root: &Path) -> Result<String, String> {
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let output = std::process::Command::new(rustc)
-        .arg("-vV")
-        .current_dir(root)
-        .output()
-        .map_err(|error| format!("`rustc -vV` did not run: {error}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        Err(format!(
-            "`rustc -vV` refused: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
+    rustc(root, &["-vV"])
 }
 
-/// The directory cargo builds this workspace in: `target_directory` from
-/// `cargo metadata`, which `CARGO_TARGET_DIR` and `build.target-dir` move.
+/// Every target the compiler in `root` knows, by the name cargo gives a
+/// target's directory of profiles under a build directory.
 ///
 /// # Errors
 ///
-/// Returns why `cargo metadata` could not be read, or that it named none.
-pub(crate) fn target_directory(root: &Path) -> Result<PathBuf, String> {
-    let output = crate::check::cargo_command(
-        root,
-        &["metadata", "--format-version", "1", "--no-deps"],
-        None,
-    )
-    .output()
-    .map_err(|error| format!("`cargo metadata` did not run: {error}"))?;
+/// Returns that it could not be asked.
+fn the_targets(root: &Path) -> Result<BTreeSet<String>, String> {
+    Ok(rustc(root, &["--print", "target-list"])?
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Where a cargo builds, as `cargo metadata` names it for that cargo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Directories {
+    /// `build_directory`: its units, their incremental sessions, and the lock
+    /// cargo takes on a build. `build.build-dir` moves it apart from the
+    /// target directory; where nothing does, it is the target directory.
+    build: PathBuf,
+    /// `target_directory`, which `CARGO_TARGET_DIR` and `build.target-dir`
+    /// move: what cargo uplifts under the name it was asked for.
+    target: PathBuf,
+}
+
+/// `path` with every `.` and `..` in it resolved by its words: cargo names a
+/// directory as it was configured, `a/../build` and all, and one directory
+/// spelled two ways would be two.
+fn lexical(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() && !resolved.has_root() {
+                    resolved.push(Component::ParentDir);
+                }
+            }
+            other => resolved.push(other),
+        }
+    }
+    resolved
+}
+
+/// The `--config` options among `args`, ahead of what is handed on after
+/// `--`: they move a build directory as the environment does, so `cargo
+/// metadata` is asked with them.
+fn configs(args: &[String]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut words = args.iter().take_while(|arg| *arg != "--");
+    while let Some(arg) = words.next() {
+        if arg == "--config" {
+            found.push(arg.clone());
+            found.extend(words.next().cloned());
+        } else if arg.starts_with("--config=") {
+            found.push(arg.clone());
+        }
+    }
+    found
+}
+
+/// Where `cargo metadata`, run as `command`, says its workspace builds.
+///
+/// # Errors
+///
+/// Returns why `cargo metadata` could not be read, or that it named no target
+/// directory.
+fn directories(command: &mut std::process::Command) -> Result<Directories, String> {
+    let output = command
+        .output()
+        .map_err(|error| format!("`cargo metadata` did not run: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "`cargo metadata` refused: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    serde_json::from_slice::<serde_json::Value>(&output.stdout)
-        .map_err(|error| format!("`cargo metadata` did not answer in JSON: {error}"))?
-        ["target_directory"]
-        .as_str()
-        .map(PathBuf::from)
-        .ok_or_else(|| "`cargo metadata` named no target directory".to_owned())
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("`cargo metadata` did not answer in JSON: {error}"))?;
+    let named = |key: &str| json[key].as_str().map(|path| lexical(Path::new(path)));
+    let target = named("target_directory")
+        .ok_or_else(|| "`cargo metadata` named no target directory".to_owned())?;
+    // A cargo older than `build.build-dir` names none, and builds in its
+    // target directory.
+    let build = named("build_directory").unwrap_or_else(|| target.clone());
+    Ok(Directories { build, target })
 }
 
-/// Writes what `asked` uses as the record `name`, beside what the compiler
-/// `rustc` says of itself.
+/// Where this workspace builds.
+///
+/// # Errors
+///
+/// Returns why `cargo metadata` could not be read.
+fn of_the_workspace(root: &Path) -> Result<Directories, String> {
+    directories(&mut crate::check::cargo_command(root, &METADATA, None))
+}
+
+/// Where the cargo `one` builds: `cargo metadata` asked in its directory,
+/// with its build directory and its `--config` options, and not noted.
+///
+/// # Errors
+///
+/// Returns why `cargo metadata` could not be read.
+fn where_asked(one: &Asked) -> Result<Directories, String> {
+    let configs = configs(&one.args);
+    let words: Vec<&str> = METADATA
+        .into_iter()
+        .chain(configs.iter().map(String::as_str))
+        .collect();
+    directories(&mut crate::check::unnoted(
+        &one.directory,
+        &words,
+        one.target.as_deref(),
+    ))
+}
+
+/// The directory cargo uplifts this workspace's builds into:
+/// `target_directory` from `cargo metadata`, which `CARGO_TARGET_DIR` and
+/// `build.target-dir` move.
+///
+/// # Errors
+///
+/// Returns why `cargo metadata` could not be read, or that it named none.
+pub(crate) fn target_directory(root: &Path) -> Result<PathBuf, String> {
+    Ok(of_the_workspace(root)?.target)
+}
+
+/// What a workspace's records are filed under: its path, hashed (64-bit
+/// FNV-1a), so two workspaces sharing a build directory write two records.
+fn filed_as(workspace: &Path) -> String {
+    let hash = workspace
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("{hash:016x}")
+}
+
+/// Writes `record` as the record `name` of `workspace`, in the build
+/// directory `home`.
+///
+/// # Errors
+///
+/// Returns why it could not be written.
+fn write_record(
+    home: &Path,
+    workspace: &Path,
+    name: &str,
+    record: &serde_json::Value,
+) -> Result<(), String> {
+    let directory = home.join(RECORDS);
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("`{}` could not be made: {error}", directory.display()))?;
+    let file = format!("{name}.{}", filed_as(workspace));
+    let path = directory.join(format!("{file}.json"));
+    let partial = directory.join(format!("{file}.json.partial"));
+    std::fs::write(&partial, record.to_string())
+        .map_err(|error| format!("`{}` could not be written: {error}", partial.display()))?;
+    std::fs::rename(&partial, &path)
+        .map_err(|error| format!("`{}` could not be put in place: {error}", path.display()))
+}
+
+/// Writes what `asked` uses as the record `name` of `workspace`, in its build
+/// directory `home`, beside what the compiler `rustc` says of itself and the
+/// build directories the units are in.
 ///
 /// # Errors
 ///
 /// Returns why the census refused or the record could not be written.
-fn record(target: &Path, name: &str, rustc: &str, asked: &[Asked]) -> Result<usize, String> {
+fn record(
+    home: &Path,
+    workspace: &Path,
+    name: &str,
+    rustc: &str,
+    asked: &[Asked],
+) -> Result<usize, String> {
     let found = census(asked)?;
-    let units: Vec<String> = found
-        .units
-        .iter()
-        .map(|unit| {
-            unit.strip_prefix(target)
-                .unwrap_or(unit)
-                .to_string_lossy()
-                .replace('\\', "/")
-        })
-        .collect();
-    let written = serde_json::json!({
-        "rustc": rustc,
-        "compiler": found.compiler,
-        "units": units,
-    });
-    let directory = target.join(RECORDS);
-    std::fs::create_dir_all(&directory)
-        .map_err(|error| format!("`{}` could not be made: {error}", directory.display()))?;
-    let path = directory.join(format!("{name}.json"));
-    let partial = directory.join(format!("{name}.json.partial"));
-    std::fs::write(&partial, written.to_string())
-        .map_err(|error| format!("`{}` could not be written: {error}", partial.display()))?;
-    std::fs::rename(&partial, &path)
-        .map_err(|error| format!("`{}` could not be put in place: {error}", path.display()))?;
+    let written_as = |path: &PathBuf| {
+        path.strip_prefix(home)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let units: Vec<String> = found.units.iter().map(written_as).collect();
+    let directories: Vec<String> = found.directories.iter().map(written_as).collect();
+    write_record(
+        home,
+        workspace,
+        name,
+        &serde_json::json!({
+            "workspace": workspace.to_string_lossy(),
+            "rustc": rustc,
+            "compiler": found.compiler,
+            "directories": directories,
+            "units": units,
+        }),
+    )?;
     Ok(units.len())
 }
 
-/// The units the records of the compiler `rustc` name, and the compiler their
-/// fingerprints name.
+/// What the records in a build directory keep.
+#[derive(Debug, Default)]
+struct Kept {
+    /// Every unit a record of this compiler names: this workspace's, and
+    /// another's that shares the directory and wrote its own.
+    units: BTreeSet<PathBuf>,
+    /// The compiler their fingerprints name.
+    compiler: u64,
+    /// The build directories this workspace's records of this compiler were
+    /// built in, which are the only ones it sweeps.
+    directories: BTreeSet<PathBuf>,
+    /// The records of a workspace that is no longer there.
+    stale: Vec<PathBuf>,
+}
+
+/// What the records in the build directory `home` keep, for `workspace` and
+/// the compiler `rustc`.
+///
+/// **Another workspace's records keep its units too**, so two that share a
+/// build directory never remove each other's; but only this workspace's
+/// records name the directories it sweeps. A record of a workspace that is no
+/// longer there keeps nothing, and is said to be stale.
 ///
 /// # Errors
 ///
-/// Returns that no record is of this compiler, or that two disagree, or one
-/// could not be read.
-fn kept(target: &Path, rustc: &str) -> Result<(BTreeSet<PathBuf>, u64), String> {
-    let directory = target.join(RECORDS);
-    let mut units = BTreeSet::new();
+/// Returns that this workspace has no record of this compiler, or that two
+/// records disagree about it, or one could not be read.
+fn kept(home: &Path, workspace: &Path, rustc: &str) -> Result<Kept, String> {
+    let directory = home.join(RECORDS);
+    let ours = filed_as(workspace);
+    let mut kept = Kept::default();
     let mut compilers = BTreeSet::new();
+    let mut of_ours = false;
     for entry in std::fs::read_dir(&directory)
         .into_iter()
         .flatten()
@@ -505,31 +753,55 @@ fn kept(target: &Path, rustc: &str) -> Result<(BTreeSet<PathBuf>, u64), String> 
         if path.extension().is_none_or(|kind| kind != "json") {
             continue;
         }
+        let mine = path
+            .file_stem()
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(|stem| stem.rsplit_once('.'))
+            .is_some_and(|(_, filed)| filed == ours);
         let text = std::fs::read_to_string(&path)
             .map_err(|error| format!("`{}` could not be read: {error}", path.display()))?;
         let json: serde_json::Value = serde_json::from_str(&text)
             .map_err(|error| format!("`{}` is not a record: {error}", path.display()))?;
+        let still_there = json["workspace"]
+            .as_str()
+            .is_some_and(|workspace| Path::new(workspace).is_dir());
+        if !mine && !still_there {
+            kept.stale.push(path);
+            continue;
+        }
         if json["rustc"].as_str() != Some(rustc) {
             continue;
         }
         compilers.insert(json["compiler"].as_u64());
-        units.extend(
-            json["units"]
+        let named = |key: &str| -> Vec<PathBuf> {
+            json[key]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(serde_json::Value::as_str)
-                .map(|unit| target.join(unit)),
-        );
+                .map(|written| lexical(&home.join(written)))
+                .collect()
+        };
+        kept.units.extend(named("units"));
+        if mine {
+            of_ours = true;
+            kept.directories.extend(named("directories"));
+        }
     }
-    match compilers.into_iter().collect::<Vec<_>>().as_slice() {
-        [Some(compiler)] => Ok((units, *compiler)),
-        [] => Err(format!(
-            "no build of this compiler is written down under `{}`, so what the build \
+    if !of_ours {
+        return Err(format!(
+            "no build of this compiler is written down for `{}` under `{}`, so what the build \
              directory's units are for cannot be said and nothing is removed: `cargo xtask \
              check` writes down what its builds use and sweeps after it",
+            workspace.display(),
             directory.display()
-        )),
+        ));
+    }
+    match compilers.into_iter().collect::<Vec<_>>().as_slice() {
+        [Some(compiler)] => {
+            kept.compiler = *compiler;
+            Ok(kept)
+        }
         _ => Err(format!(
             "the records under `{}` of this compiler name different fingerprints for it, so \
              nothing is removed: `cargo xtask check` writes them again",
@@ -553,27 +825,38 @@ pub(crate) struct Swept {
     pub(crate) bytes: u64,
 }
 
-/// Every profile directory under `target`: the build directory's own, a
-/// target's under it, and a build directory's of its own inside it.
-fn profiles(target: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut waiting = vec![(target.to_path_buf(), 0_usize)];
-    while let Some((directory, depth)) = waiting.pop() {
-        if is_a_profile(&directory) {
-            found.push(directory);
-            continue;
-        }
-        if depth == 3 {
-            continue;
-        }
-        for entry in std::fs::read_dir(&directory)
+/// Every profile directory of the build directory `build`: one of its own,
+/// and one under a directory of its named after a target the compiler knows,
+/// where cargo puts a target's.
+///
+/// **No deeper, and no other directory**: another tool's build directory
+/// nested inside this one — an editor's, which `cargo.targetDir` puts at
+/// `target/rust-analyzer` — holds profiles too, and they are its own.
+fn profiles(build: &Path, targets: &BTreeSet<String>) -> Vec<PathBuf> {
+    let directories = |directory: &Path| -> Vec<std::fs::DirEntry> {
+        std::fs::read_dir(directory)
             .into_iter()
             .flatten()
             .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .collect()
+    };
+    let mut found = Vec::new();
+    for entry in directories(build) {
+        let path = entry.path();
+        if is_a_profile(&path) {
+            found.push(path);
+        } else if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| targets.contains(name))
         {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                waiting.push((entry.path(), depth + 1));
-            }
+            found.extend(
+                directories(&path)
+                    .iter()
+                    .map(std::fs::DirEntry::path)
+                    .filter(|profile| is_a_profile(profile)),
+            );
         }
     }
     found.sort();
@@ -834,17 +1117,33 @@ fn sweep_one(
     Ok(())
 }
 
-/// Sweeps every profile directory under `target` of what the records of the
-/// compiler `rustc` do not keep.
+/// Sweeps every profile of the build directories `workspace`'s records in
+/// `home` were built in of what the records of the compiler `rustc` there do
+/// not keep, where `targets` are the targets the compiler knows; and removes
+/// the records of a workspace that is no longer there.
 ///
 /// # Errors
 ///
 /// Returns why nothing could be kept, or what could not be locked or removed.
-fn sweep(target: &Path, rustc: &str) -> Result<Swept, String> {
-    let (kept, compiler) = kept(target, rustc)?;
+fn sweep(
+    home: &Path,
+    workspace: &Path,
+    rustc: &str,
+    targets: &BTreeSet<String>,
+) -> Result<Swept, String> {
+    let kept = kept(home, workspace, rustc)?;
+    for stale in &kept.stale {
+        std::fs::remove_file(stale)
+            .map_err(|error| format!("`{}` could not be removed: {error}", stale.display()))?;
+    }
     let mut swept = Swept::default();
-    for profile in profiles(target) {
-        sweep_one(&profile, &kept, compiler, &mut swept)?;
+    let every: BTreeSet<PathBuf> = kept
+        .directories
+        .iter()
+        .flat_map(|build| profiles(build, targets))
+        .collect();
+    for profile in every {
+        sweep_one(&profile, &kept.units, kept.compiler, &mut swept)?;
     }
     Ok(swept)
 }
@@ -869,16 +1168,16 @@ fn so_far(root: &Path) -> Vec<Asked> {
 }
 
 /// After a full `check` passes: what its builds use written down, and the
-/// build directory swept of everything no record names.
+/// build directories swept of everything no record names.
 ///
 /// # Errors
 ///
 /// Returns why the census or the sweep refused.
 pub(crate) fn after_a_passing_check(root: &Path) -> Result<(), String> {
-    let target = target_directory(root)?;
+    let home = of_the_workspace(root)?.build;
     let rustc = the_compiler(root)?;
-    record(&target, "check", &rustc, &so_far(root))?;
-    say(&sweep(&target, &rustc)?);
+    record(&home, root, "check", &rustc, &so_far(root))?;
+    say(&sweep(&home, root, &rustc, &the_targets(root)?)?);
     Ok(())
 }
 
@@ -890,8 +1189,8 @@ pub(crate) fn after_a_passing_check(root: &Path) -> Result<(), String> {
 ///
 /// Returns why the census refused or the record could not be written.
 pub(crate) fn after_a_build(root: &Path) -> Result<(), String> {
-    let target = target_directory(root)?;
-    record(&target, "build", &the_compiler(root)?, &so_far(root))?;
+    let home = of_the_workspace(root)?.build;
+    record(&home, root, "build", &the_compiler(root)?, &so_far(root))?;
     Ok(())
 }
 
@@ -902,8 +1201,13 @@ pub(crate) fn after_a_build(root: &Path) -> Result<(), String> {
 ///
 /// Returns why nothing could be kept, or what could not be locked or removed.
 pub(crate) fn run(root: &Path) -> Result<(), String> {
-    let target = target_directory(root)?;
-    say(&sweep(&target, &the_compiler(root)?)?);
+    let home = of_the_workspace(root)?.build;
+    say(&sweep(
+        &home,
+        root,
+        &the_compiler(root)?,
+        &the_targets(root)?,
+    )?);
     Ok(())
 }
 
@@ -940,8 +1244,9 @@ fn in_words(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Asked, THE_WINDOW, Unit, census, crate_of, in_words, incremental_is_kept, is_a_unit, kept,
-        last_session, package_of, placed, profiles, record, replayed, sweep, the_compiler,
+        Asked, Directories, THE_WINDOW, Unit, census, crate_of, in_words, incremental_is_kept,
+        is_a_unit, kept, last_session, package_of, placed, profiles, record, replayed, sweep,
+        the_compiler, the_same_file, the_targets, write_record,
     };
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
@@ -987,7 +1292,8 @@ mod tests {
     }
 
     /// A repository shaped as this one is, at `version`: a workspace of `a`, a
-    /// library with a build script; `b`, a library, a binary and an
+    /// library with a build script and an example, which no crate here has
+    /// yet and `cargo test` would build; `b`, a library, a binary and an
     /// integration test over both; and `w`, a library built as `noctua-wasm`
     /// is, for a target named and in release. Beside it, outside it, `g`, a
     /// crate of its own as the generated crate is, and `consumer`, which runs
@@ -1027,6 +1333,10 @@ mod tests {
                     "a/src/lib.rs",
                     "//! A.\n\n/// One.\n#[must_use]\npub const fn one() -> u32 {\n    1\n}\n",
                 ),
+                (
+                    "a/examples/one.rs",
+                    "//! One, shown.\n\nfn main() {\n    assert_eq!(a::one(), 1);\n}\n",
+                ),
                 ("b/Cargo.toml", &b),
                 (
                     "b/src/lib.rs",
@@ -1059,24 +1369,45 @@ mod tests {
         );
     }
 
+    /// A cargo asked in `directory` with `args`, given `target` as its target
+    /// directory and `build` as its build directory — `--config`, which
+    /// outranks the environment — so it follows neither a `CARGO_TARGET_DIR`
+    /// nor a `build.build-dir` the suite was run with.
+    fn asked(directory: &Path, args: &[&str], target: &Path, build: &Path) -> Asked {
+        let mut args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let at = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len());
+        args.splice(
+            at..at,
+            [
+                "--config".to_owned(),
+                format!("build.build-dir='{}'", build.display()),
+            ],
+        );
+        Asked {
+            directory: directory.to_path_buf(),
+            args,
+            target: Some(target.to_path_buf()),
+        }
+    }
+
     /// The builds `check` and `build` make, in every shape the sweep reads:
     /// the lints of every target and the tests, a crate outside the workspace
-    /// built and another run, each into a build directory of its own inside
+    /// built and another run, each into a target directory of its own inside
     /// this one, a library built for a target named in release, and a binary
-    /// run, as the alias runs this tool. Each is given its build directory, so
-    /// none follows a `CARGO_TARGET_DIR` the suite was run with.
-    fn the_gate(root: &Path, rustc: &str) -> Vec<Asked> {
+    /// run, as the alias runs this tool. Each builds in its target directory,
+    /// or all in `apart` where one is given, as `build.build-dir` has them.
+    fn the_gate(root: &Path, rustc: &str, apart: Option<&Path>) -> Vec<Asked> {
         let target = root.join("target");
-        let directory = target.to_string_lossy().into_owned();
         let host = rustc
             .lines()
             .find_map(|line| line.strip_prefix("host: "))
             .expect("rustc names its host")
             .to_owned();
-        let asked = |directory: &Path, args: &[&str], target: Option<PathBuf>| Asked {
-            directory: directory.to_path_buf(),
-            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-            target,
+        let asked = |directory: &Path, args: &[&str], target: PathBuf| {
+            asked(directory, args, &target, apart.unwrap_or(&target))
         };
         vec![
             asked(
@@ -1085,28 +1416,22 @@ mod tests {
                     "clippy",
                     "--workspace",
                     "--all-targets",
-                    "--target-dir",
-                    &directory,
                     "--",
                     "-D",
                     "warnings",
                 ],
-                None,
+                target.clone(),
             ),
-            asked(
-                root,
-                &["test", "--workspace", "--quiet", "--target-dir", &directory],
-                None,
-            ),
+            asked(root, &["test", "--workspace", "--quiet"], target.clone()),
             asked(
                 &root.join("g"),
                 &["build", "--quiet"],
-                Some(target.join("generated-crate")),
+                target.join("generated-crate"),
             ),
             asked(
                 &root.join("consumer"),
                 &["run", "--quiet"],
-                Some(target.join("examples")),
+                target.join("examples"),
             ),
             asked(
                 root,
@@ -1118,25 +1443,10 @@ mod tests {
                     "--target",
                     &host,
                     "--release",
-                    "--target-dir",
-                    &directory,
                 ],
-                None,
+                target.clone(),
             ),
-            asked(
-                root,
-                &[
-                    "run",
-                    "-q",
-                    "-p",
-                    "b",
-                    "--target-dir",
-                    &directory,
-                    "--",
-                    "ignored",
-                ],
-                None,
-            ),
+            asked(root, &["run", "-q", "-p", "b", "--", "ignored"], target),
         ]
     }
 
@@ -1156,9 +1466,29 @@ mod tests {
         }
     }
 
-    /// Every unit directory under `target`.
-    fn units_under(target: &Path) -> BTreeSet<PathBuf> {
-        profiles(target)
+    /// Every target the compiler knows, asked once.
+    fn known_targets() -> &'static BTreeSet<String> {
+        static KNOWN: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+        KNOWN.get_or_init(|| the_targets(&std::env::temp_dir()).expect("rustc answers"))
+    }
+
+    /// Every profile of the build directory `build`, and of the build
+    /// directories the gate gives the crates outside the workspace inside it.
+    fn profiles_of(build: &Path) -> Vec<PathBuf> {
+        [
+            build.to_path_buf(),
+            build.join("generated-crate"),
+            build.join("examples"),
+        ]
+        .iter()
+        .flat_map(|build| profiles(build, known_targets()))
+        .collect()
+    }
+
+    /// Every unit directory of the build directory `build`, and of the build
+    /// directories the gate gives the crates outside the workspace inside it.
+    fn units_under(build: &Path) -> BTreeSet<PathBuf> {
+        profiles_of(build)
             .iter()
             .flat_map(|profile| {
                 std::fs::read_dir(profile.join("build"))
@@ -1178,10 +1508,10 @@ mod tests {
             .collect()
     }
 
-    /// Every incremental crate directory under `target`, with when its last
-    /// session began.
-    fn incremental_under(target: &Path) -> BTreeMap<PathBuf, Option<SystemTime>> {
-        profiles(target)
+    /// Every incremental crate directory of the build directory `build`, and
+    /// of those inside it, with when its last session began.
+    fn incremental_under(build: &Path) -> BTreeMap<PathBuf, Option<SystemTime>> {
+        profiles_of(build)
             .iter()
             .flat_map(|profile| {
                 std::fs::read_dir(profile.join("incremental"))
@@ -1268,6 +1598,7 @@ mod tests {
     /// written down by a record of this one as `build`'s would be.
     fn of_another_compiler(
         target: &Path,
+        workspace: &Path,
         live: &BTreeSet<PathBuf>,
         rustc: &str,
         compiler: u64,
@@ -1293,11 +1624,13 @@ mod tests {
             }
         }
         let names_it = serde_json::json!({
+            "workspace": workspace,
             "rustc": rustc,
             "compiler": compiler,
+            "directories": [""],
             "units": ["debug/build/a/0000000000000000"],
         });
-        write(target, &[("nc-built/build.json", &names_it.to_string())]);
+        write_record(target, workspace, "build", &names_it).expect("a writable scratch");
         planted
     }
 
@@ -1328,14 +1661,16 @@ mod tests {
         let target = root.join("target");
         let rustc = the_compiler(root).expect("rustc answers");
         a_workspace(root, "0.0.1");
-        let gate = the_gate(root, &rustc);
+        let gate = the_gate(root, &rustc, None);
         ran(&gate);
         let superseded = units_under(&target);
         let before = incremental_under(&target);
         a_workspace(root, "0.1.0");
         ran(&gate);
-        record(&target, "check", &rustc, &gate).expect("the census places every unit");
-        let (live, compiler) = kept(&target, &rustc).expect("a record of this compiler");
+        record(&target, root, "check", &rustc, &gate).expect("the census places every unit");
+        let (live, compiler) = kept(&target, root, &rustc)
+            .map(|kept| (kept.units, kept.compiler))
+            .expect("a record of this compiler");
         let after_the_gate = incremental_under(&target);
         assert!(
             superseded.len() > 25 && superseded.is_disjoint(&live),
@@ -1359,7 +1694,7 @@ mod tests {
             "the gate's builds use units the census did not write down: {of_doctests:?}"
         );
         let debug = target.join("debug");
-        let of_another_compiler = of_another_compiler(&target, &live, &rustc, compiler);
+        let of_another_compiler = of_another_compiler(&target, root, &live, &rustc, compiler);
         let of_no_unit = of_no_unit(&debug);
         write(
             &debug,
@@ -1370,7 +1705,8 @@ mod tests {
             ],
         );
 
-        let swept = sweep(&target, &rustc).expect("the sweep runs");
+        let targets = the_targets(root).expect("rustc answers");
+        let swept = sweep(&target, root, &rustc, &targets).expect("the sweep runs");
 
         let missing: Vec<&PathBuf> = live.iter().filter(|unit| !unit.is_dir()).collect();
         assert!(
@@ -1436,10 +1772,11 @@ mod tests {
         let target = root.join("target");
         let rustc = the_compiler(root).expect("rustc answers");
         a_workspace(root, "0.1.0");
-        let gate = the_gate(root, &rustc);
+        let gate = the_gate(root, &rustc, None);
         ran(&gate);
-        record(&target, "check", &rustc, &gate).expect("the census places every unit");
-        sweep(&target, &rustc).expect("the sweep runs");
+        record(&target, root, "check", &rustc, &gate).expect("the census places every unit");
+        let targets = the_targets(root).expect("rustc answers");
+        sweep(&target, root, &rustc, &targets).expect("the sweep runs");
         let first = units_under(&target);
         let first_incremental = incremental_under(&target).len();
         let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("written");
@@ -1454,10 +1791,12 @@ mod tests {
             )],
         );
         ran(&gate);
-        record(&target, "check", &rustc, &gate).expect("the census places every unit");
-        sweep(&target, &rustc).expect("the sweep runs");
+        record(&target, root, "check", &rustc, &gate).expect("the census places every unit");
+        sweep(&target, root, &rustc, &targets).expect("the sweep runs");
         let second = units_under(&target);
-        let (live, _) = kept(&target, &rustc).expect("a record of this compiler");
+        let live = kept(&target, root, &rustc)
+            .expect("a record of this compiler")
+            .units;
         assert!(
             first.difference(&second).count() > 10,
             "the profile changed and the units did not, so there was no second generation"
@@ -1474,12 +1813,304 @@ mod tests {
         every_unit_is_fresh(&gate);
     }
 
-    /// The sweep waits for a cargo holding a profile's lock before it removes
-    /// anything there.
+    /// With a build directory apart from the target directory —
+    /// `build.build-dir` — the units are read, written down and swept where
+    /// cargo builds them, and what it uplifts into the target directory, an
+    /// example's binary too, is placed by the unit it is of.
     #[test]
-    fn the_sweep_waits_for_a_cargo_holding_the_build_directory() {
-        let scratch = Scratch::new("lock");
-        let target = scratch.root.join("target");
+    fn a_build_directory_apart_from_the_target_directory_is_kept_and_swept() {
+        let scratch = Scratch::new("apart");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let build = root.join("elsewhere");
+        let rustc = the_compiler(root).expect("rustc answers");
+        a_workspace(root, "0.0.1");
+        let gate = the_gate(root, &rustc, Some(&build));
+        ran(&gate);
+        let superseded = units_under(&build);
+        a_workspace(root, "0.1.0");
+        ran(&gate);
+        assert!(
+            units_under(&target).is_empty() && target.join("debug/examples/one").is_file(),
+            "the builds did not keep their units apart from what they uplift"
+        );
+        record(&build, root, "check", &rustc, &gate).expect("the census places every unit");
+        let live = kept(&build, root, &rustc)
+            .expect("a record of this compiler")
+            .units;
+        assert!(
+            superseded.len() > 25 && superseded.is_disjoint(&live),
+            "the version moved and {} unit(s) are still used, so there was no earlier generation \
+             to remove",
+            superseded.intersection(&live).count()
+        );
+        let targets = the_targets(root).expect("rustc answers");
+        let swept = sweep(&build, root, &rustc, &targets).expect("the sweep runs");
+        let missing: Vec<&PathBuf> = live.iter().filter(|unit| !unit.is_dir()).collect();
+        assert!(
+            missing.is_empty(),
+            "the sweep removed units the build uses: {missing:?}"
+        );
+        let left: Vec<&PathBuf> = superseded.iter().filter(|unit| unit.exists()).collect();
+        assert!(
+            left.is_empty(),
+            "the generation before the version moved is still in the build directory: {left:?}"
+        );
+        assert!(swept.other_builds >= superseded.len());
+        every_unit_is_fresh(&gate);
+    }
+
+    /// Another tool's build directory nested inside this one — an editor's,
+    /// which `cargo.targetDir` puts at `target/rust-analyzer` — is not this
+    /// tool's, and the sweep leaves every unit of it.
+    #[test]
+    fn another_tools_build_directory_inside_this_one_is_left_alone() {
+        let scratch = Scratch::new("nested");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let rustc = the_compiler(root).expect("rustc answers");
+        a_workspace(root, "0.1.0");
+        let gate = [asked(
+            root,
+            &["build", "--quiet", "-p", "b"],
+            &target,
+            &target,
+        )];
+        ran(&gate);
+        let editor = target.join("rust-analyzer");
+        ran(&[asked(
+            root,
+            &["check", "--quiet", "-p", "b"],
+            &editor,
+            &editor,
+        )]);
+        let its = units_under(&editor);
+        assert!(!its.is_empty(), "the editor's check built nothing");
+        record(&target, root, "check", &rustc, &gate).expect("the census places every unit");
+        let targets = the_targets(root).expect("rustc answers");
+        sweep(&target, root, &rustc, &targets).expect("the sweep runs");
+        let lost: Vec<&PathBuf> = its.iter().filter(|unit| !unit.is_dir()).collect();
+        assert!(
+            lost.is_empty(),
+            "the sweep removed units of another tool's build directory inside this one: {lost:?}"
+        );
+    }
+
+    /// Two workspaces sharing one build directory keep each other's units: a
+    /// record is filed by workspace as well as by verb, so neither writes over
+    /// the other's, and each sweep keeps what both name.
+    #[test]
+    fn two_workspaces_sharing_a_build_directory_keep_each_others_units() {
+        let scratch = Scratch::new("shared");
+        let shared = scratch.root.join("shared");
+        let rustc = the_compiler(&scratch.root).expect("rustc answers");
+        let targets = the_targets(&scratch.root).expect("rustc answers");
+        let builds = |root: &Path| {
+            [asked(
+                root,
+                &["build", "--quiet", "-p", "b"],
+                &shared,
+                &shared,
+            )]
+        };
+        let workspaces = [
+            (scratch.root.join("one"), "0.1.0"),
+            (scratch.root.join("other"), "0.2.0"),
+        ];
+        for (root, version) in &workspaces {
+            a_workspace(root, version);
+            ran(&builds(root));
+            record(&shared, root, "check", &rustc, &builds(root))
+                .expect("the census places every unit");
+        }
+        let named = kept(&shared, &workspaces[0].0, &rustc)
+            .expect("a record of this compiler")
+            .units;
+        for (root, _) in &workspaces {
+            let its = kept(&shared, root, &rustc)
+                .expect("a record of this compiler")
+                .units;
+            assert_eq!(
+                its, named,
+                "a workspace's sweep keeps less than both records name"
+            );
+        }
+        assert!(
+            named.len() >= 6,
+            "{} unit(s) are named, which is not two workspaces' builds",
+            named.len()
+        );
+        for (root, _) in &workspaces {
+            sweep(&shared, root, &rustc, &targets).expect("the sweep runs");
+        }
+        let lost: Vec<&PathBuf> = named.iter().filter(|unit| !unit.is_dir()).collect();
+        assert!(
+            lost.is_empty(),
+            "a workspace's sweep removed units another sharing its build directory uses: {lost:?}"
+        );
+    }
+
+    /// A unit planted at `profile` of `package`, named `hash`, whose
+    /// fingerprint names the compiler `compiler`.
+    fn a_unit(profile: &Path, package: &str, hash: &str, compiler: u64) -> PathBuf {
+        let unit = profile.join("build").join(package).join(hash);
+        let fingerprint = serde_json::json!({ "rustc": compiler }).to_string();
+        write(
+            &unit,
+            &[(&format!("fingerprint/lib-{package}.json"), &fingerprint)],
+        );
+        unit
+    }
+
+    /// A record of the workspace `workspace` and the compiler `rustc` that
+    /// keeps `units` in the build directory it is written in.
+    fn a_record_of(workspace: &Path, rustc: &str, units: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "workspace": workspace,
+            "rustc": rustc,
+            "compiler": 1,
+            "directories": [""],
+            "units": units,
+        })
+    }
+
+    /// A record of another compiler beside this one's is passed over, not
+    /// taken for a disagreement: after the toolchain moves, the earlier
+    /// compiler's records stay until each verb writes its own again.
+    #[test]
+    fn a_record_of_another_compiler_is_passed_over() {
+        let scratch = Scratch::new("compilers");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let mut earlier = a_record_of(
+            root,
+            "an earlier compiler",
+            &["debug/build/a/fedcba9876543210"],
+        );
+        earlier["compiler"] = serde_json::json!(2);
+        write_record(&target, root, "build", &earlier).expect("a writable scratch");
+        let current = a_record_of(root, "this compiler", &["debug/build/a/0123456789abcdef"]);
+        write_record(&target, root, "check", &current).expect("a writable scratch");
+        let kept = kept(&target, root, "this compiler")
+            .expect("this compiler's record is read, and the earlier one passed over");
+        assert_eq!(kept.compiler, 1);
+        assert_eq!(
+            kept.units,
+            BTreeSet::from([target.join("debug/build/a/0123456789abcdef")])
+        );
+    }
+
+    /// With no record of this compiler for this workspace the sweep refuses
+    /// and removes nothing — with no record at all, with one of another
+    /// compiler alone, and with another workspace's alone: what the units are
+    /// for cannot be said.
+    #[test]
+    fn with_no_record_of_this_workspace_and_compiler_nothing_is_removed() {
+        let scratch = Scratch::new("unrecorded");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let profile = a_profile_to_sweep(root, &target, "another compiler");
+        let unit = a_unit(&profile, "a", "0123456789abcdef", 1);
+        let another = root.join("another workspace");
+        std::fs::create_dir_all(&another).expect("a writable scratch");
+        let theirs = a_record_of(&another, "this compiler", &[]);
+        for (case, then) in [
+            ("a record of another compiler alone", None),
+            ("another workspace's record alone", Some(&theirs)),
+            ("no record at all", None),
+        ] {
+            if let Some(record) = then {
+                write_record(&target, &another, "check", record).expect("a writable scratch");
+            }
+            if case == "no record at all" {
+                std::fs::remove_dir_all(target.join("nc-built")).expect("written");
+            }
+            let refused = sweep(&target, root, "this compiler", &BTreeSet::new());
+            assert!(
+                refused.is_err_and(|why| why.contains("nothing is removed")),
+                "with {case} the sweep went on"
+            );
+            assert!(
+                unit.is_dir() && profile.join("deps").is_dir(),
+                "with {case} the sweep removed what no record of it can say the use of"
+            );
+        }
+    }
+
+    /// A record of a workspace that is no longer there keeps nothing and goes:
+    /// a checkout moved or removed beside a shared build directory would
+    /// otherwise keep its units for as long as the compiler stays.
+    #[test]
+    fn a_record_of_a_workspace_no_longer_there_keeps_nothing_and_goes() {
+        let scratch = Scratch::new("stale");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let profile = target.join("debug");
+        write(&profile, &[(".cargo-build-lock", "")]);
+        let ours = a_unit(&profile, "a", "0123456789abcdef", 1);
+        let theirs = a_unit(&profile, "a", "fedcba9876543210", 1);
+        let gone = root.join("moved away");
+        let record = a_record_of(root, "this compiler", &["debug/build/a/0123456789abcdef"]);
+        write_record(&target, root, "check", &record).expect("a writable scratch");
+        let record = a_record_of(&gone, "this compiler", &["debug/build/a/fedcba9876543210"]);
+        write_record(&target, &gone, "check", &record).expect("a writable scratch");
+        let swept =
+            sweep(&target, root, "this compiler", &BTreeSet::new()).expect("the sweep runs");
+        assert!(
+            ours.is_dir(),
+            "the sweep removed a unit this workspace's record keeps"
+        );
+        assert!(
+            !theirs.exists(),
+            "a unit only a workspace no longer there names is kept"
+        );
+        assert_eq!(swept.other_builds, 1);
+        let records = std::fs::read_dir(target.join("nc-built"))
+            .expect("written")
+            .count();
+        assert_eq!(
+            records, 1,
+            "the record of a workspace no longer there is kept"
+        );
+    }
+
+    /// What a census asks again includes this tool's own build, which
+    /// `cargo xtask` makes before any step runs: without it the sweep after
+    /// every check would remove the running tool's unit, and every
+    /// `cargo xtask` would build it again.
+    #[test]
+    fn this_tools_own_build_is_asked_again() {
+        let root = Path::new("a root");
+        assert!(
+            super::so_far(root).contains(&super::this_tool(root)),
+            "this tool's own build is not asked again"
+        );
+    }
+
+    /// A file cargo uplifted by copying — from a build directory on another
+    /// file system, where it cannot link — is the same file as what it
+    /// copies; one of the same length and other bytes is not.
+    #[test]
+    fn an_uplifted_copy_is_the_same_file_as_what_it_copies() {
+        let scratch = Scratch::new("copy");
+        let root = &scratch.root;
+        write(root, &[("unit/out/b", "a binary"), ("other", "a binarY")]);
+        let copy = root.join("b");
+        std::fs::copy(root.join("unit/out/b"), &copy).expect("a writable scratch");
+        assert!(
+            the_same_file(&root.join("unit/out/b"), &copy),
+            "a copy is not taken for what it copies"
+        );
+        assert!(
+            !the_same_file(&root.join("other"), &copy),
+            "a file of the same length and other bytes is taken for the same file"
+        );
+    }
+
+    /// A build directory `target` of the workspace `root` whose one profile,
+    /// `debug`, holds cargo's three locks and the layout cargo wrote before,
+    /// and a record of `rustc` that keeps nothing in it.
+    fn a_profile_to_sweep(root: &Path, target: &Path, rustc: &str) -> PathBuf {
         let profile = target.join("debug");
         write(
             &profile,
@@ -1490,29 +2121,101 @@ mod tests {
                 ("deps/liba-0123456789abcdef.rlib", "an old library"),
             ],
         );
-        let nothing = serde_json::json!({"rustc": "a compiler", "compiler": 1, "units": []});
-        write(&target, &[("nc-built/check.json", &nothing.to_string())]);
-        let held = std::fs::File::open(profile.join(".cargo-build-lock")).expect("written");
-        held.lock().expect("a lock nobody holds");
+        let nothing = serde_json::json!({
+            "workspace": root,
+            "rustc": rustc,
+            "compiler": 1,
+            "directories": [""],
+            "units": [],
+        });
+        write_record(target, root, "check", &nothing).expect("a writable scratch");
+        profile
+    }
+
+    /// The sweep waits for a cargo holding any one of a profile's locks before
+    /// it removes anything there: the build lock, the lock a build holds
+    /// shared beside it, and the artifact lock, each held alone.
+    #[test]
+    fn the_sweep_waits_for_a_cargo_holding_any_of_the_build_directorys_locks() {
+        for (lock, shared) in [
+            (".cargo-build-lock", false),
+            (".cargo-lock", true),
+            (".cargo-artifact-lock", false),
+        ] {
+            let scratch = Scratch::new("lock");
+            let root = scratch.root.clone();
+            let target = root.join("target");
+            let profile = a_profile_to_sweep(&root, &target, "a compiler");
+            let held = std::fs::File::open(profile.join(lock)).expect("written");
+            if shared {
+                held.lock_shared().expect("a lock nobody holds");
+            } else {
+                held.lock().expect("a lock nobody holds");
+            }
+            let sweeping = {
+                let target = target.clone();
+                std::thread::spawn(move || sweep(&target, &root, "a compiler", &BTreeSet::new()))
+            };
+            std::thread::sleep(Duration::from_millis(500));
+            let waited = profile.join("deps").exists();
+            held.unlock().expect("held");
+            let swept = sweeping
+                .join()
+                .expect("the sweep does not panic")
+                .expect("the sweep runs");
+            assert!(
+                waited,
+                "the sweep removed what a cargo holding `{lock}` may be writing"
+            );
+            assert!(
+                !profile.join("deps").exists(),
+                "the sweep did not remove `deps` once `{lock}` was free"
+            );
+            assert_eq!(swept.legacy, 1);
+        }
+    }
+
+    /// The sweep takes cargo's locks in the order cargo takes them, so it
+    /// never holds one a cargo needs next while it waits for one that cargo
+    /// holds. Cargo 1.100 takes `.cargo-build-lock` exclusively, then
+    /// `.cargo-lock` shared, then `.cargo-artifact-lock` exclusively
+    /// (measured under strace); a sweep that took the artifact lock first
+    /// would wait for `.cargo-lock` holding what that cargo waits for, and
+    /// neither would ever go on.
+    #[test]
+    fn the_sweep_takes_cargos_locks_in_cargos_order() {
+        let scratch = Scratch::new("order");
+        let root = scratch.root.clone();
+        let target = root.join("target");
+        let profile = a_profile_to_sweep(&root, &target, "a compiler");
+        let open = |lock: &str| std::fs::File::open(profile.join(lock)).expect("written");
+        let building = open(".cargo-build-lock");
+        building.lock().expect("a lock nobody holds");
+        let beside = open(".cargo-lock");
+        beside.lock_shared().expect("a lock nobody holds");
         let sweeping = {
             let target = target.clone();
-            std::thread::spawn(move || sweep(&target, "a compiler"))
+            std::thread::spawn(move || sweep(&target, &root, "a compiler", &BTreeSet::new()))
         };
         std::thread::sleep(Duration::from_millis(500));
-        assert!(
-            profile.join("deps").exists(),
-            "the sweep removed what a cargo holding the build directory's lock may be writing"
-        );
-        held.unlock().expect("held");
-        let swept = sweeping
+        // The cargo goes on to the artifact lock, and finds it free only if
+        // the sweep took nothing ahead of the lock that cargo holds.
+        let artifacts = open(".cargo-artifact-lock");
+        let free = artifacts.try_lock().is_ok();
+        // Every lock let go either way, so a sweep in the wrong order is a
+        // failed assertion and not a test that never ends.
+        drop(artifacts);
+        drop(beside);
+        drop(building);
+        sweeping
             .join()
             .expect("the sweep does not panic")
             .expect("the sweep runs");
         assert!(
-            !profile.join("deps").exists(),
-            "the sweep did not remove `deps` once the lock was free"
+            free,
+            "the sweep took `.cargo-artifact-lock` while a cargo held `.cargo-build-lock`, and \
+             waits for `.cargo-lock`, which that cargo holds while it waits for the artifact lock"
         );
-        assert_eq!(swept.legacy, 1);
     }
 
     /// A unit no directory of the build is, reported by cargo — a page of
@@ -1531,9 +2234,13 @@ mod tests {
                 "features": [],
             })
         };
+        let at = Directories {
+            build: nowhere.clone(),
+            target: nowhere.clone(),
+        };
         let mut units = BTreeSet::new();
         for unplaced in [nowhere.join("liba.rlib"), nowhere.join("doc/a/index.html")] {
-            let refused = placed(&message(&unplaced), &mut units);
+            let refused = placed(&message(&unplaced), &at, &mut units);
             assert!(
                 refused.is_err_and(|why| why.contains("nothing is removed")),
                 "`{}`, which nothing places, was accepted",
@@ -1541,7 +2248,7 @@ mod tests {
             );
         }
         let unit = nowhere.join("debug/build/a/0123456789abcdef");
-        placed(&message(&unit.join("out/liba.rlib")), &mut units)
+        placed(&message(&unit.join("out/liba.rlib")), &at, &mut units)
             .expect("a unit's own output is placed");
         assert_eq!(units, BTreeSet::from([unit]));
     }
