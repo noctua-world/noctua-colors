@@ -53,9 +53,9 @@ pub(crate) fn build(root: &Path, site_root: &Path) -> Result<bool, String> {
         return Ok(false);
     }
 
-    let status = Command::new(env!("CARGO"))
-        .current_dir(root)
-        .args([
+    let status = crate::check::cargo_command(
+        root,
+        &[
             "build",
             "--quiet",
             "--package",
@@ -63,9 +63,11 @@ pub(crate) fn build(root: &Path, site_root: &Path) -> Result<bool, String> {
             "--target",
             TARGET,
             "--release",
-        ])
-        .status()
-        .map_err(|error| format!("could not run cargo: {error}"))?;
+        ],
+        None,
+    )
+    .status()
+    .map_err(|error| format!("could not run cargo: {error}"))?;
 
     if !status.success() {
         return Err("noctua-wasm did not compile for the browser".to_owned());

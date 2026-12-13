@@ -61,6 +61,16 @@ pub(crate) fn run(root: &Path, spec_path: &Path, colors_only: bool) -> Result<()
     ui::gap();
     if failures.is_empty() {
         ui::heading("check passed");
+        // **And the build directory kept to what this run's builds use**,
+        // after the verdict, so a run that failed removes nothing a fix would
+        // build again. Never after `--colors-only`, which runs a part of the
+        // gate and would write down a part of its builds
+        // (`xtask/src/sweep.rs`).
+        if !colors_only {
+            crate::sweep::after_a_passing_check(root).map_err(|why| {
+                format!("check passed, and the build directory was not swept: {why}")
+            })?;
+        }
         Ok(())
     } else {
         Err(format!("check failed: {}", failures.join(", ")))
@@ -161,11 +171,14 @@ fn generated_output(
     // Built into the workspace's own target directory rather than inside
     // system/. Otherwise compiling leaves artifacts among the generated files,
     // and the determinism check — which diffs two builds of system/ — starts
-    // comparing incremental-compilation fingerprints.
+    // comparing incremental-compilation fingerprints. Inside the directory
+    // cargo names, wherever `CARGO_TARGET_DIR` moves it, so the sweep after a
+    // pass reaches its earlier generations.
+    let target = crate::sweep::target_directory(root)?;
     match cargo_with_target(
         &root.join("system/rust"),
         &["build", "--quiet"],
-        &root.join("target/generated-crate"),
+        &target.join("generated-crate"),
     ) {
         Ok(()) => ui::ok("the generated Rust crate compiles"),
         Err(error) => {
@@ -181,7 +194,7 @@ fn generated_output(
     // workspace `cargo test` would never reach it.
     let example = root.join("examples/consumer-rust");
     if example.is_dir() {
-        match cargo_with_target(&example, &["run", "--quiet"], &root.join("target/examples")) {
+        match cargo_with_target(&example, &["run", "--quiet"], &target.join("examples")) {
             Ok(()) => ui::ok("the example consumer builds and runs against system/rust"),
             Err(error) => {
                 ui::failure(&error);
@@ -204,14 +217,29 @@ fn generated_output(
     Ok(failures)
 }
 
-fn run_cargo(directory: &Path, args: &[&str], target: Option<&Path>) -> Result<(), String> {
+/// Every cargo this tool starts: in `directory`, given `target` as its build
+/// directory where one is given.
+///
+/// **Noted, so the sweep after a passing check can ask each again for what it
+/// built** (`xtask/src/sweep.rs`). A cargo this tool starts any other way
+/// builds units the sweep removes, and builds them again at every run.
+pub(crate) fn cargo_command(directory: &Path, args: &[&str], target: Option<&Path>) -> Command {
+    crate::sweep::note(directory, args, target);
+    unnoted(directory, args, target)
+}
+
+/// The same cargo, not noted: the census's own, which asks a build again.
+pub(crate) fn unnoted(directory: &Path, args: &[&str], target: Option<&Path>) -> Command {
     let mut command = Command::new(env!("CARGO"));
     command.args(args).current_dir(directory);
     if let Some(target) = target {
         command.env("CARGO_TARGET_DIR", target);
     }
+    command
+}
 
-    let output = command
+fn run_cargo(directory: &Path, args: &[&str], target: Option<&Path>) -> Result<(), String> {
+    let output = cargo_command(directory, args, target)
         .output()
         .map_err(|error| format!("could not run cargo: {error}"))?;
 

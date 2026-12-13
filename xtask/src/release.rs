@@ -119,8 +119,9 @@ fn rebuild_with_the_new_version(root: &Path, spec_path: &Path) -> Result<(), Str
         .to_string_lossy()
         .into_owned();
 
-    let status = std::process::Command::new(env!("CARGO"))
-        .args([
+    let status = crate::check::cargo_command(
+        root,
+        &[
             "run",
             "--quiet",
             "--package",
@@ -130,10 +131,11 @@ fn rebuild_with_the_new_version(root: &Path, spec_path: &Path) -> Result<(), Str
             &spec,
             "build",
             "--system",
-        ])
-        .current_dir(root)
-        .status()
-        .map_err(|error| format!("could not rebuild: {error}"))?;
+        ],
+        None,
+    )
+    .status()
+    .map_err(|error| format!("could not rebuild: {error}"))?;
 
     if status.success() {
         Ok(())

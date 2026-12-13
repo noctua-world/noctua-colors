@@ -103,6 +103,7 @@ code has already met.
 ```sh
 cargo xtask check                 # everything
 cargo xtask check --colors-only   # skip fmt, lints and tests, for tuning colours
+cargo xtask build --sweep         # the build directory, kept to what this tool's builds use
 cargo test --workspace            # just the tests
 ```
 

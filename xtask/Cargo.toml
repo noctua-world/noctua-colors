@@ -3,7 +3,10 @@ name = "xtask"
 description = "The developer command surface for noctua-colors."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# Its own, above the workspace's: the sweep holds cargo's locks with
+# `File::lock`, stable since 1.89. Never published, and built only by the
+# toolchain `rust-toolchain.toml` pins, so no consumer's compiler is asked for it.
+rust-version = "1.89"
 license.workspace = true
 publish = false
 

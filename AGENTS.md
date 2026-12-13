@@ -178,7 +178,8 @@ crates/noctua-docs/    the documentation site's generator (maud), two locales. R
                        system/ only
 crates/noctua-wasm/    browser bindings over the engine, for the site's playground
 crates/noctua-colors/  the facade crate that holds the name on crates.io. No code
-xtask/                 the six verbs, plus the wasm bundle build
+xtask/                 the six verbs, plus the wasm bundle build and the build
+                       directory's sweep
 specs/noctua.toml      the spec — the only file a developer edits
 system/                the published colour system. COMMITTED. Never hand-edited;
                        only `build --system` and `release` write here
@@ -234,6 +235,7 @@ output disagree about what shipped.
 ```bash
 cargo xtask build                      # compile the spec into target/system/ — scratch
 cargo xtask build --system             # ...into system/, the published colour system
+cargo xtask build --sweep              # the build directory, kept to what this tool's builds use
 cargo xtask check                      # the single gate
 cargo xtask dev                        # watch the spec, rebuild, serve with live reload
 cargo xtask export                     # copy system/ into every registered consumer
@@ -251,6 +253,27 @@ spec; the generated crate compiles; `examples/consumer-rust` runs; `package.json
 then `cargo fmt --check`, clippy with warnings denied, and the tests. **`--colors-only` skips
 those last three**, for a fast loop while tuning colours on a developer's machine. CI must never
 pass it.
+
+**A passing `check` sweeps the build directory** (`xtask/src/sweep.rs`). Cargo removes nothing it
+built: a change to a feature, a profile, a dependency's version or the compiler gives a unit a
+directory of its own beside the one it had, and an incremental session is kept per unit beside it,
+so a build directory grows without bound (the measurement is in the module's header). Every
+cargo this tool starts goes through one door (`check::cargo_command`), which notes it; after the
+verdict each one that builds is asked again, in its own directory and build directory, with
+`--message-format=json` and nothing else changed, every unit cargo reports is placed in the
+directory it is — an uplifted file by the unit whose output it is a link of — and what nothing
+places is a refusal rather than a guess. What the gate's builds use is written down under the
+build directory, and what a `build` of the site uses apart, so the playground `check` does not
+build survives it. Then every profile's directory, each under cargo's own locks, loses every unit
+no record of this compiler names, every unit whose fingerprint names another compiler, every
+incremental directory of no unit kept, and the layout cargo wrote before units had directories of
+their own. `--colors-only` writes nothing down and sweeps nothing. `cargo xtask build --sweep` is
+the sweep alone, keeping what the last records name. A build this tool did not make — an editor's
+`cargo check` sharing the directory, a hand-run `cargo build` — is in no record and is removed,
+so such a tool is given a build directory of its own; and every cargo a step adds goes through
+the door, or the sweep removes its units and the next run builds them again. The generated crate
+and `examples/consumer-rust` build into `generated-crate/` and `examples/` inside the build
+directory, wherever `CARGO_TARGET_DIR` moves it, so the sweep reaches them.
 
 **Two versions, on two clocks.** The colour system's is the spec's `[system]` table: what a tag
 means, what both registries publish, what `TOKEN-POLICY.md` governs. The compiler's is
