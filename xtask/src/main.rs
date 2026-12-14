@@ -68,8 +68,9 @@ enum Command {
         /// the incremental directories of none and cargo's earlier layout,
         /// each profile's removed under cargo's own lock. What was built since
         /// the last `check` wrote its record is left, as a cargo beside this
-        /// one may be about to run it. `check` does it after a pass; this is
-        /// the same step alone.
+        /// one may be about to run it; what such a cargo reuses from before is
+        /// not. Refused where no `check` has written its record. `check` does
+        /// it after a pass; this is the same step alone.
         #[arg(long, conflicts_with_all = ["no_site", "system"])]
         sweep: bool,
     },

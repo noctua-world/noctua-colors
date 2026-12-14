@@ -278,21 +278,26 @@ names no checkout — another tool's sharing the directory — keeps what it nam
 since this checkout's gate last wrote its record is left for the next sweep** (or since the run
 began, where that is earlier): cargo holds none of those locks while it runs what it built, and a
 test run beside the sweep — this checkout's, or another checkout's gate sharing the directory — may
-be about to run it. `--colors-only` writes nothing down and sweeps nothing.
-`cargo xtask build --sweep` is the sweep alone, keeping what the last records name and what this
-tool's own build uses now, which no record names once a version, a dependency or a profile has moved
-it. A build this tool did not make in a directory it sweeps — an editor's `cargo check` sharing it,
-a hand-run `cargo build`, another project's sharing a `CARGO_TARGET_DIR` and writing no record — is
-removed by the first sweep after a gate that passed since it was built, so such a tool is given a
-build directory of its own: anywhere, inside the target directory too (rust-analyzer's
-`cargo.targetDir = true`), which the sweep never enters. Every cargo a step adds goes through the
-door, or the sweep removes its units and the next run builds them again; a test fails on a cargo
-this tool starts any other way. The generated crate and `examples/consumer-rust` build into
-`generated-crate/` and `examples/` inside the target directory, wherever `CARGO_TARGET_DIR` moves
-it, and the record names the build directories they used, so the sweep reaches them. **xtask's
-`rust-version` is the cargo whose build directory the census reads**, 1.100, the first to give each
-unit a directory of its own; under a lower floor an earlier cargo runs the whole gate and fails it
-in a census that places nothing, and a test fails on that floor.
+be about to run it. **That is all such a run is kept**: cargo writes nothing for a unit it finds
+fresh, so a unit started before that line which the run reuses and no record names — a hand-run
+`cargo test` of a shape the gate does not ask, another checkout's gate that has not passed since it
+built — goes from under it, and the run fails with cargo's `could not execute process` until it is
+run again. `--colors-only` writes nothing down and sweeps nothing. `cargo xtask build --sweep` is
+the sweep alone, drawing the gate's line and so refusing where no `check` has written its record,
+and keeping what the last records name and what this tool's own build uses now, which no record
+names once a version, a dependency or a profile has moved it. A build this tool did not make in a
+directory it sweeps — an editor's `cargo check` sharing it, a hand-run `cargo build`, another
+project's sharing a `CARGO_TARGET_DIR` and writing no record — is removed by the first sweep after a
+gate that passed since it was built, so such a tool is given a build directory of its own: anywhere,
+inside the target directory too (rust-analyzer's `cargo.targetDir = true`), which the sweep never
+enters. Every cargo a step adds goes through the door, or the sweep removes its units and the next
+run builds them again; a test fails on a cargo this tool starts any other way. The generated crate
+and `examples/consumer-rust` build into `generated-crate/` and `examples/` inside the target
+directory, wherever `CARGO_TARGET_DIR` moves it, and the record names the build directories they
+used, so the sweep reaches them. **xtask's `rust-version` is the cargo whose build directory the
+census reads**, 1.100, the first to give each unit a directory of its own; under a lower floor an
+earlier cargo runs the whole gate and fails it in a census that places nothing, and a test fails on
+that floor.
 
 **Two versions, on two clocks.** The colour system's is the spec's `[system]` table: what a tag
 means, what both registries publish, what `TOKEN-POLICY.md` governs. The compiler's is

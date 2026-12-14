@@ -45,9 +45,15 @@
 //! this workspace's gate last wrote down what its builds use is left for the
 //! next sweep**, whatever built it, because cargo holds none of those locks
 //! while it runs what it built: a test run beside the sweep, this checkout's
-//! or another's sharing the directory, may be about to run it. And
-//! `cargo xtask build --sweep` is the sweep alone, which keeps this tool's own
-//! build as it is now beside what the records name.
+//! or another's sharing the directory, may be about to run it. **That is all
+//! a run beside the sweep is kept**: cargo writes nothing for a unit it finds
+//! fresh, so a unit started before that line which such a run reuses and no
+//! record names — a hand-run `cargo test` of a shape no gate asks, another
+//! checkout's gate that has not passed since it built — goes from under it,
+//! and the run fails with cargo's `could not execute process` until it is
+//! run again. And `cargo xtask build --sweep` is the sweep alone: it draws the
+//! gate's line, so it refuses where no gate has written its builds down, and
+//! keeps this tool's own build as it is now beside what the records name.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -1186,18 +1192,26 @@ fn sweep(
 /// `targets` are the targets the compiler knows, but what was started since
 /// the line [`since`] draws for a run that `began` then.
 ///
+/// **Only where the gate has written its builds down**, which is the line it
+/// draws: with no such record the line would be when this sweep began, and
+/// every unit a test run beside it built a moment before would go from under
+/// it.
+///
 /// **The running tool's build as it is now**, which `cargo xtask` made before
-/// this tool started and which no record names where its units moved since
-/// the last `check` wrote one — a version `release` moved, a dependency, a
-/// profile. Kept by the records alone, the units this tool and the crates it
-/// uses were just built in would go, and the next `cargo xtask` would build
-/// them all again.
+/// this tool started and which no record names where its units moved away
+/// from what the last `check` wrote down — a version, a dependency, a
+/// profile. Where they moved to units started before that record — a
+/// checkout gone back to a version whose units cargo still has — the line
+/// does not leave them either: kept by the records alone, the units this
+/// tool and the crates it uses were built in would go, and the next
+/// `cargo xtask` would build them all again.
 ///
 /// # Errors
 ///
-/// Returns why nothing could be kept, that the tool's build could not be
-/// asked again or names another compiler than the records, or what could not
-/// be locked or removed.
+/// Returns that no gate of `workspace` has written its builds down, why
+/// nothing could be kept, that the tool's build could not be asked again or
+/// names another compiler than the records, or what could not be locked or
+/// removed.
 fn alone(
     home: &Path,
     workspace: &Path,
@@ -1206,7 +1220,16 @@ fn alone(
     tool: &Asked,
     began: SystemTime,
 ) -> Result<Swept, String> {
-    let since = since(home, workspace, began);
+    let Some(written) = last_written(home, workspace) else {
+        return Err(format!(
+            "no gate of `{}` has written down what its builds use under `{}`, so the sweep alone \
+             has no line to leave a run beside it what that run built, and nothing is removed: \
+             `cargo xtask check` writes it down and sweeps after it",
+            workspace.display(),
+            home.join(RECORDS).display()
+        ));
+    };
+    let since = written.min(began);
     let mut kept = kept(home, workspace, rustc)?;
     let its = census(std::slice::from_ref(tool))?;
     if its
@@ -1272,11 +1295,19 @@ fn so_far(root: &Path) -> Vec<Asked> {
     asked
 }
 
+/// When `workspace`'s gate last wrote down what its builds use in the build
+/// directory `home`: the time of its `check` record, where there is one.
+fn last_written(home: &Path, workspace: &Path) -> Option<SystemTime> {
+    std::fs::metadata(record_of(home, workspace, "check"))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
 /// The line a sweep draws: a unit started since it is left for the next
 /// sweep, whatever built it and whether or not a record names it. When
-/// `workspace`'s gate last wrote down what its
-/// builds use in the build directory `home` — its `check` record — or when
-/// this run `began`, where that is earlier or there is no such record.
+/// `workspace`'s gate last wrote down what its builds use in the build
+/// directory `home` — its `check` record — or when this run `began`, where
+/// that is earlier or there is no such record.
 ///
 /// **Cargo holds none of the build directory's locks while it runs what it
 /// built**: measured, `cargo test` takes them to compile and lets them go
@@ -1285,10 +1316,15 @@ fn so_far(root: &Path) -> Vec<Asked> {
 /// to run a unit no record names, and the sweep would remove it from under
 /// it. A unit built since the gate last wrote its record is one such a cargo
 /// may have built; the next sweep removes it if no record names it by then.
+///
+/// **Only such a unit is left.** Cargo writes nothing for a unit it finds
+/// fresh — measured, a second `cargo test` changed no file of the build
+/// directory — so a unit started before the line that a run beside the sweep
+/// reuses, and no record names, cannot be told from one no cargo asks for
+/// any more, and goes from under that run: it fails with cargo's `could not
+/// execute process`, and runs again once it has built the unit again.
 fn since(home: &Path, workspace: &Path, began: SystemTime) -> SystemTime {
-    std::fs::metadata(record_of(home, workspace, "check"))
-        .and_then(|metadata| metadata.modified())
-        .map_or(began, |written| written.min(began))
+    last_written(home, workspace).map_or(began, |written| written.min(began))
 }
 
 /// What `asked` uses written down as `workspace`'s `check` record in its
@@ -1356,11 +1392,12 @@ pub(crate) fn after_a_build(root: &Path) -> Result<(), String> {
 
 /// `cargo xtask build --sweep`: the sweep `check` makes after a pass, alone,
 /// keeping what the last records of this compiler name and what this tool's
-/// own build uses now.
+/// own build uses now; refused where no `check` has written its builds down.
 ///
 /// # Errors
 ///
-/// Returns why nothing could be kept, or what could not be locked or removed.
+/// Returns that no gate has written its builds down, why nothing could be
+/// kept, or what could not be locked or removed.
 pub(crate) fn run(root: &Path) -> Result<(), String> {
     let began = began();
     let home = of_the_workspace(root)?.build;
@@ -2780,11 +2817,13 @@ mod tests {
 
     /// The sweep alone — `cargo xtask build --sweep` — keeps the running
     /// tool's build as it is now, which no record names once its units moved
-    /// after the last record: here a version moved, as `release` moves it,
-    /// after a `build` wrote down what it uses, and `b`'s binary is run as the
-    /// alias runs this tool. No gate wrote its builds down, so the line is
-    /// when the sweep began, after the alias built the tool: kept by the
-    /// records alone, every unit that run was just built in would go.
+    /// away from what the gate wrote down: here the gate wrote down the tool
+    /// at one version, and the checkout went back to the version before, as a
+    /// branch switched back does, whose units cargo still has and finds
+    /// fresh. `b`'s binary is run as the alias runs this tool. Those units
+    /// were started before the gate's record, so its line does not leave
+    /// them: kept by the records alone, every unit the running tool uses
+    /// would go.
     #[test]
     fn the_sweep_alone_keeps_this_tools_own_build_where_it_moved() {
         let scratch = Scratch::new("alone");
@@ -2798,34 +2837,109 @@ mod tests {
             &target,
             &target,
         );
+        // A version moved in the manifests alone, so the sources cargo finds
+        // the earlier units fresh against are the ones it built them from.
+        let versioned = |from: &str, to: &str| {
+            for manifest in ["a/Cargo.toml", "b/Cargo.toml", "w/Cargo.toml"] {
+                let path = root.join(manifest);
+                let text = std::fs::read_to_string(&path).expect("written");
+                std::fs::write(
+                    &path,
+                    text.replace(&format!("\"{from}\""), &format!("\"{to}\"")),
+                )
+                .expect("a writable scratch");
+            }
+        };
         a_workspace(root, "0.0.1");
         ran(std::slice::from_ref(&tool));
-        record(&target, root, "build", &rustc, std::slice::from_ref(&tool))
+        let before = census(std::slice::from_ref(&tool))
+            .expect("the census places every unit")
+            .units;
+        versioned("0.0.1", "0.1.0");
+        ran(std::slice::from_ref(&tool));
+        record(&target, root, "check", &rustc, std::slice::from_ref(&tool))
             .expect("the census places every unit");
         let recorded = kept(&target, root, &rustc)
             .expect("a record of this compiler")
             .units;
-        a_workspace(root, "0.1.0");
+        let written = std::fs::metadata(record_of(&target, root, "check"))
+            .and_then(|record| record.modified())
+            .expect("written");
+        versioned("0.1.0", "0.0.1");
         ran(std::slice::from_ref(&tool));
         let now = census(std::slice::from_ref(&tool))
             .expect("the census places every unit")
             .units;
         assert!(
-            now.len() >= 4 && now.is_disjoint(&recorded),
-            "the version moved and {} of the tool's unit(s) are still the ones written down, so \
-             nothing moved",
-            now.intersection(&recorded).count()
+            now == before && now.len() >= 4 && now.is_disjoint(&recorded),
+            "the checkout went back and the tool's units are not the ones it had there, apart \
+             from those written down: {now:?}"
         );
-        let began = SystemTime::now();
-        let swept = alone(&target, root, &rustc, &targets, &tool, began).expect("the sweep runs");
+        // A build script's run keeps no time of its own, and the line leaves
+        // no unit that keeps none.
+        assert!(
+            now.iter()
+                .all(|unit| super::started(unit).is_none_or(|started| started < written)),
+            "cargo built the tool's units again after the gate's record, so its line leaves them"
+        );
+        let swept = alone(&target, root, &rustc, &targets, &tool, SystemTime::now())
+            .expect("the sweep runs");
         let lost: Vec<&PathBuf> = now.iter().filter(|unit| !unit.is_dir()).collect();
         assert!(
             lost.is_empty(),
-            "the sweep alone removed units the running tool was just built in: {lost:?}"
+            "the sweep alone removed units the running tool uses: {lost:?}"
         );
         assert_eq!(
             swept.other_builds, 0,
             "the sweep alone removed units the records name"
+        );
+    }
+
+    /// The sweep alone refuses, removing nothing, where no gate of the
+    /// workspace has written its builds down — a `build`'s record alone is
+    /// there: the line is the gate's record, and drawn at when the sweep
+    /// began it would leave nothing a test run beside it built a moment
+    /// before.
+    #[test]
+    fn the_sweep_alone_refuses_where_no_gate_wrote_its_builds_down() {
+        let scratch = Scratch::new("alone-no-gate");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let profile = target.join("debug");
+        write(&profile, &[(".cargo-build-lock", "")]);
+        let a_moment_ago = a_unit(&profile, "a", "0123456789abcdef", 1);
+        started_at(&a_moment_ago, SystemTime::now() - Duration::from_secs(60));
+        write_record(
+            &target,
+            root,
+            "build",
+            &a_record_of(root, "this compiler", &[]),
+        )
+        .expect("a writable scratch");
+        // A tool asked as `metadata`, which builds nothing: the census asks
+        // no cargo again.
+        let nothing = Asked {
+            directory: root.clone(),
+            args: vec!["metadata".to_owned()],
+            target: None,
+        };
+        let refused = alone(
+            &target,
+            root,
+            "this compiler",
+            &BTreeSet::new(),
+            &nothing,
+            SystemTime::now(),
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|why| why.contains("nothing is removed")),
+            "the sweep alone went on with no gate's line: {refused:?}"
+        );
+        assert!(
+            a_moment_ago.is_dir(),
+            "the sweep alone removed a unit started a moment before it"
         );
     }
 
