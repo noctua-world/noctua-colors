@@ -1007,6 +1007,8 @@ const fn linked_elsewhere(_metadata: &std::fs::Metadata) -> bool {
 ///
 /// Returns why it could not be removed.
 fn remove(path: &Path, bytes: &mut u64) -> Result<(), String> {
+    #[cfg(test)]
+    tests::before_removing(path);
     let held = size_of(path);
     let removed = if path.is_dir() {
         std::fs::remove_dir_all(path)
@@ -2216,6 +2218,91 @@ mod tests {
             "the sweep took `.cargo-artifact-lock` while a cargo held `.cargo-build-lock`, and \
              waits for `.cargo-lock`, which that cargo holds while it waits for the artifact lock"
         );
+    }
+
+    /// A profile whose locks a test tries at each removal a sweep on the
+    /// test's own thread makes, and what it found.
+    struct Watched {
+        /// The profile whose locks are tried.
+        profile: PathBuf,
+        /// Every path the sweep was about to remove, with each of cargo's
+        /// locks on the profile another handle could take then.
+        removals: Vec<(PathBuf, Vec<&'static str>)>,
+    }
+
+    std::thread_local! {
+        /// What the test on this thread watches, where it watches anything:
+        /// a thread's own, so a sweep another test runs beside it is not read.
+        static WATCHED: std::cell::RefCell<Option<Watched>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called by [`super::remove`] before it removes `path`. Where the test on
+    /// this thread watches a profile, each of cargo's locks on it is tried
+    /// from a handle of its own, as a cargo starting then would take it, and
+    /// every one taken is written down beside `path` and let go.
+    pub(super) fn before_removing(path: &Path) {
+        WATCHED.with_borrow_mut(|watched| {
+            if let Some(watched) = watched {
+                let free = super::CARGO_LOCKS
+                    .into_iter()
+                    .filter(|lock| {
+                        std::fs::File::open(watched.profile.join(lock))
+                            .is_ok_and(|file| file.try_lock().is_ok())
+                    })
+                    .collect();
+                watched.removals.push((path.to_path_buf(), free));
+            }
+        });
+    }
+
+    /// The sweep holds all three of cargo's locks on a profile for as long as
+    /// it removes anything there, so a cargo that starts after the sweep has
+    /// begun waits for it to end rather than building into what it removes:
+    /// at each removal — cargo's earlier layout, an earlier run of a build
+    /// script, an incremental crate directory, a unit and the package
+    /// directory it leaves empty — no lock can be taken beside the sweep.
+    #[test]
+    fn the_sweep_holds_cargos_locks_for_as_long_as_it_removes() {
+        let scratch = Scratch::new("held");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let profile = a_profile_to_sweep(root, &target, "a compiler");
+        let unit = a_unit(&profile, "a", "0123456789abcdef", 1);
+        let incremental = of_no_unit(&profile);
+        let run = profile.join("build").join("b-0123456789abcdef");
+        write(&run, &[("output", "an earlier run of a build script")]);
+        WATCHED.set(Some(Watched {
+            profile: profile.clone(),
+            removals: Vec::new(),
+        }));
+        let swept = sweep(&target, root, "a compiler", &BTreeSet::new());
+        let watched = WATCHED.take().expect("watched until now");
+        swept.expect("the sweep runs");
+        let removed: BTreeSet<PathBuf> = watched
+            .removals
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
+        assert_eq!(
+            removed,
+            BTreeSet::from([
+                profile.join("deps"),
+                run,
+                incremental,
+                unit,
+                profile.join("build").join("a"),
+            ]),
+            "the sweep did not remove what the profile was planted with"
+        );
+        for (path, free) in &watched.removals {
+            assert!(
+                free.is_empty(),
+                "the sweep removed `{}` while {free:?} could be taken beside it, so a cargo \
+                 starting then builds into what it removes",
+                path.display()
+            );
+        }
     }
 
     /// A unit no directory of the build is, reported by cargo — a page of
