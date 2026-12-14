@@ -29,7 +29,9 @@ and is the file to read before changing anything here.
 
 ## Quick start
 
-Requires only a Rust toolchain. There is nothing to install first — the
+Requires only a Rust toolchain, stable 1.100 or later, which `rustup update
+stable` brings; an earlier cargo refuses to build `xtask`, and
+`xtask/Cargo.toml` says why. There is nothing to install first — the
 `cargo xtask` alias ships in `.cargo/config.toml`, and the WebAssembly target
 the playground needs is declared in `rust-toolchain.toml` and installed by
 `xtask` itself.

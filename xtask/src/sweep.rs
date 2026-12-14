@@ -2340,6 +2340,26 @@ mod tests {
         assert_eq!(units, BTreeSet::from([unit]));
     }
 
+    /// This tool asks for a cargo that writes the build directory the census
+    /// reads, a unit in a directory of its own: cargo 1.100 or later
+    /// (`xtask/Cargo.toml` says why and how it was measured). Under a lower
+    /// `rust-version` an earlier cargo builds this tool, runs the whole gate,
+    /// and fails it, in this module's fixtures and past them in the census
+    /// after the verdict, which places no unit.
+    #[test]
+    fn this_tool_asks_for_a_cargo_that_writes_the_layout_the_census_reads() {
+        let floor: Vec<u32> = env!("CARGO_PKG_RUST_VERSION")
+            .split('.')
+            .map(|part| part.parse().expect("a rust-version is numbers"))
+            .collect();
+        assert!(
+            floor.as_slice() >= [1, 100].as_slice(),
+            "xtask's rust-version is {}, and a cargo before 1.100 writes a build directory the \
+             census places nothing in",
+            env!("CARGO_PKG_RUST_VERSION")
+        );
+    }
+
     /// A census refuses a build it cannot run again, so a record is never
     /// written over what a failed census found; and what it asks is not noted
     /// as a build of its own, to be asked again by the next.
