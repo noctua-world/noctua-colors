@@ -220,13 +220,14 @@ fn package_of(id: &str) -> Option<&str> {
 }
 
 /// Whether two paths are one file: a link of one inode where the system says
-/// so, its length and its time where it does not, and otherwise the same
-/// bytes.
+/// so, and otherwise the same bytes.
 ///
 /// **The bytes, for a copy**: cargo links what it uplifts where it can and
 /// copies it where it cannot — measured, a build directory on another file
 /// system than the target directory's gave a binary of one link and another
-/// inode.
+/// inode. **Never a length and a time alone**: a copy on Windows keeps the
+/// time of what it copies, and two files written within one tick of the
+/// clock a file system stamps them with share one.
 fn the_same_file(one: &Path, other: &Path) -> bool {
     let (Ok(first), Ok(second)) = (std::fs::metadata(one), std::fs::metadata(other)) else {
         return false;
@@ -238,12 +239,6 @@ fn the_same_file(one: &Path, other: &Path) -> bool {
     {
         use std::os::unix::fs::MetadataExt as _;
         if first.dev() == second.dev() && first.ino() == second.ino() {
-            return true;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        if first.modified().ok().is_some() && first.modified().ok() == second.modified().ok() {
             return true;
         }
     }
@@ -2901,7 +2896,10 @@ mod tests {
 
     /// A file cargo uplifted by copying — from a build directory on another
     /// file system, where it cannot link — is the same file as what it
-    /// copies; one of the same length and other bytes is not.
+    /// copies; one of the same length and time and other bytes is not. **The
+    /// same time on every system**: a copy on Windows keeps the time of what
+    /// it copies, and two files written within one tick of the file system's
+    /// clock share one.
     #[test]
     fn an_uplifted_copy_is_the_same_file_as_what_it_copies() {
         let scratch = Scratch::new("copy");
@@ -2909,6 +2907,14 @@ mod tests {
         write(root, &[("unit/out/b", "a binary"), ("other", "a binarY")]);
         let copy = root.join("b");
         std::fs::copy(root.join("unit/out/b"), &copy).expect("a writable scratch");
+        let at = SystemTime::now() - Duration::from_secs(60);
+        for path in [&root.join("unit/out/b"), &root.join("other"), &copy] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_modified(at))
+                .expect("a writable scratch");
+        }
         assert!(
             the_same_file(&root.join("unit/out/b"), &copy),
             "a copy is not taken for what it copies"
