@@ -41,7 +41,8 @@
 //! is neither, and is left alone. The sweep holds cargo's locks on each
 //! directory it removes from, in the order cargo takes them, so it never
 //! removes what a cargo running beside it is writing. And
-//! `cargo xtask build --sweep` is the sweep alone.
+//! `cargo xtask build --sweep` is the sweep alone, which keeps this tool's own
+//! build as it is now beside what the records name.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -1146,7 +1147,57 @@ fn sweep(
     rustc: &str,
     targets: &BTreeSet<String>,
 ) -> Result<Swept, String> {
-    let kept = kept(home, workspace, rustc)?;
+    swept_but(&kept(home, workspace, rustc)?, targets)
+}
+
+/// The sweep alone: what the records in `home` keep for `workspace` and the
+/// compiler `rustc`, and what `tool` uses now, asked of cargo again; every
+/// other unit of the build directories the records name goes, where
+/// `targets` are the targets the compiler knows.
+///
+/// **The running tool's build as it is now**, which `cargo xtask` made before
+/// this tool started and which no record names where its units moved since
+/// the last `check` wrote one — a version `release` moved, a dependency, a
+/// profile. Kept by the records alone, the units this tool and the crates it
+/// uses were just built in would go, and the next `cargo xtask` would build
+/// them all again.
+///
+/// # Errors
+///
+/// Returns why nothing could be kept, that the tool's build could not be
+/// asked again or names another compiler than the records, or what could not
+/// be locked or removed.
+fn alone(
+    home: &Path,
+    workspace: &Path,
+    rustc: &str,
+    targets: &BTreeSet<String>,
+    tool: &Asked,
+) -> Result<Swept, String> {
+    let mut kept = kept(home, workspace, rustc)?;
+    let its = census(std::slice::from_ref(tool))?;
+    if its
+        .compiler
+        .is_some_and(|compiler| compiler != kept.compiler)
+    {
+        return Err(format!(
+            "this tool's own build names another compiler than the records under `{}`, so \
+             nothing is removed: `cargo xtask check` writes them again",
+            home.join(RECORDS).display()
+        ));
+    }
+    kept.units.extend(its.units);
+    swept_but(&kept, targets)
+}
+
+/// Sweeps every profile of the build directories `kept` names of every unit
+/// it does not keep under its compiler, where `targets` are the targets the
+/// compiler knows; and removes the records it found stale.
+///
+/// # Errors
+///
+/// Returns what could not be locked or removed.
+fn swept_but(kept: &Kept, targets: &BTreeSet<String>) -> Result<Swept, String> {
     for stale in &kept.stale {
         std::fs::remove_file(stale)
             .map_err(|error| format!("`{}` could not be removed: {error}", stale.display()))?;
@@ -1210,18 +1261,20 @@ pub(crate) fn after_a_build(root: &Path) -> Result<(), String> {
 }
 
 /// `cargo xtask build --sweep`: the sweep `check` makes after a pass, alone,
-/// keeping what the last records of this compiler name.
+/// keeping what the last records of this compiler name and what this tool's
+/// own build uses now.
 ///
 /// # Errors
 ///
 /// Returns why nothing could be kept, or what could not be locked or removed.
 pub(crate) fn run(root: &Path) -> Result<(), String> {
     let home = of_the_workspace(root)?.build;
-    say(&sweep(
+    say(&alone(
         &home,
         root,
         &the_compiler(root)?,
         &the_targets(root)?,
+        &this_tool(root),
     )?);
     Ok(())
 }
@@ -1259,9 +1312,9 @@ fn in_words(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Asked, Directories, THE_WINDOW, Unit, census, crate_of, in_words, incremental_is_kept,
-        is_a_unit, kept, last_session, package_of, placed, profiles, record, replayed, sweep,
-        the_compiler, the_same_file, the_targets, write_record,
+        Asked, Directories, THE_WINDOW, Unit, alone, census, crate_of, in_words,
+        incremental_is_kept, is_a_unit, kept, last_session, package_of, placed, profiles, record,
+        replayed, sweep, the_compiler, the_same_file, the_targets, write_record,
     };
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
@@ -2284,6 +2337,88 @@ mod tests {
         assert!(
             super::so_far(root).contains(&super::this_tool(root)),
             "this tool's own build is not asked again"
+        );
+    }
+
+    /// The sweep alone — `cargo xtask build --sweep` — keeps the running
+    /// tool's build as it is now, which no record names once its units moved
+    /// after the last `check`: here a version moved, as `release` moves it,
+    /// and `b`'s binary is run as the alias runs this tool. Kept by the
+    /// records alone, every unit that run was just built in would go.
+    #[test]
+    fn the_sweep_alone_keeps_this_tools_own_build_where_it_moved() {
+        let scratch = Scratch::new("alone");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let rustc = the_compiler(root).expect("rustc answers");
+        let targets = the_targets(root).expect("rustc answers");
+        let tool = asked(
+            root,
+            &["run", "--quiet", "--package", "b"],
+            &target,
+            &target,
+        );
+        a_workspace(root, "0.0.1");
+        ran(std::slice::from_ref(&tool));
+        record(&target, root, "check", &rustc, std::slice::from_ref(&tool))
+            .expect("the census places every unit");
+        let recorded = kept(&target, root, &rustc)
+            .expect("a record of this compiler")
+            .units;
+        a_workspace(root, "0.1.0");
+        ran(std::slice::from_ref(&tool));
+        let now = census(std::slice::from_ref(&tool))
+            .expect("the census places every unit")
+            .units;
+        assert!(
+            now.len() >= 4 && now.is_disjoint(&recorded),
+            "the version moved and {} of the tool's unit(s) are still the ones written down, so \
+             nothing moved",
+            now.intersection(&recorded).count()
+        );
+        let swept = alone(&target, root, &rustc, &targets, &tool).expect("the sweep runs");
+        let lost: Vec<&PathBuf> = now.iter().filter(|unit| !unit.is_dir()).collect();
+        assert!(
+            lost.is_empty(),
+            "the sweep alone removed units the running tool was just built in: {lost:?}"
+        );
+        assert_eq!(
+            swept.other_builds, 0,
+            "the sweep alone removed units the records name"
+        );
+    }
+
+    /// The sweep alone refuses, removing nothing, where the running tool's
+    /// build names another compiler than the records: kept under theirs, the
+    /// tool's units would go as another compiler's.
+    #[test]
+    fn the_sweep_alone_refuses_a_tool_of_another_compiler_than_the_records() {
+        let scratch = Scratch::new("alone-compiler");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let rustc = the_compiler(root).expect("rustc answers");
+        let tool = asked(
+            root,
+            &["run", "--quiet", "--package", "b"],
+            &target,
+            &target,
+        );
+        a_workspace(root, "0.1.0");
+        ran(std::slice::from_ref(&tool));
+        let its = census(std::slice::from_ref(&tool))
+            .expect("the census places every unit")
+            .units;
+        let profile = a_profile_to_sweep(root, &target, &rustc);
+        let refused = alone(&target, root, &rustc, &BTreeSet::new(), &tool);
+        let lost: Vec<&PathBuf> = its.iter().filter(|unit| !unit.is_dir()).collect();
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|why| why.contains("another compiler"))
+                && lost.is_empty()
+                && profile.join("deps").is_dir(),
+            "the sweep alone went on under the records' compiler ({refused:?}) and removed \
+             {lost:?}"
         );
     }
 

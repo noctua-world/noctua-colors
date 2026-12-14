@@ -63,10 +63,11 @@ enum Command {
 
         /// Sweep the build directory of what this tool's builds do not use instead.
         ///
-        /// Every unit no record of the last `check` or `build` names, every
-        /// unit of another compiler, the incremental directories of none and
-        /// cargo's earlier layout, each profile's removed under cargo's own
-        /// lock. `check` does it after a pass; this is the same step alone.
+        /// Every unit no record of the last `check` or `build` names and this
+        /// tool's own build does not use now, every unit of another compiler,
+        /// the incremental directories of none and cargo's earlier layout,
+        /// each profile's removed under cargo's own lock. `check` does it
+        /// after a pass; this is the same step alone.
         #[arg(long, conflicts_with_all = ["no_site", "system"])]
         sweep: bool,
     },

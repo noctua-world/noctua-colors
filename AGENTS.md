@@ -274,18 +274,19 @@ compiler, every incremental directory of no unit kept, and the layout cargo wrot
 had directories of their own; and a record of a checkout no longer there keeps nothing and goes,
 while one that names no checkout — another tool's sharing the directory — keeps what it names.
 `--colors-only` writes nothing down and sweeps nothing. `cargo xtask build --sweep` is the sweep
-alone, keeping what the last records name. A build this tool did not make in a directory it
-sweeps — an editor's `cargo check` sharing it, a hand-run `cargo build`, another project's sharing
-a `CARGO_TARGET_DIR` and writing no record — is removed, so such a tool is given a build
-directory of its own: anywhere, inside the target directory too (rust-analyzer's
-`cargo.targetDir = true`), which the sweep never enters. Every cargo a step adds goes through the
-door, or the sweep removes its units and the next run builds them again; a test fails on a cargo
-this tool starts any other way. The generated crate and `examples/consumer-rust` build into
-`generated-crate/` and `examples/` inside the target directory, wherever `CARGO_TARGET_DIR` moves
-it, and the record names the build directories they used, so the sweep reaches them. **xtask's
-`rust-version` is the cargo whose build directory the census reads**, 1.100, the first to give each
-unit a directory of its own; under a lower floor an earlier cargo runs the whole gate and fails it
-in a census that places nothing, and a test fails on that floor.
+alone, keeping what the last records name and what this tool's own build uses now, which no
+record names once a version, a dependency or a profile has moved it. A build this tool did not
+make in a directory it sweeps — an editor's `cargo check` sharing it, a hand-run `cargo build`,
+another project's sharing a `CARGO_TARGET_DIR` and writing no record — is removed, so such a tool
+is given a build directory of its own: anywhere, inside the target directory too
+(rust-analyzer's `cargo.targetDir = true`), which the sweep never enters. Every cargo a step adds
+goes through the door, or the sweep removes its units and the next run builds them again; a test
+fails on a cargo this tool starts any other way. The generated crate and `examples/consumer-rust`
+build into `generated-crate/` and `examples/` inside the target directory, wherever
+`CARGO_TARGET_DIR` moves it, and the record names the build directories they used, so the sweep
+reaches them. **xtask's `rust-version` is the cargo whose build directory the census reads**,
+1.100, the first to give each unit a directory of its own; under a lower floor an earlier cargo
+runs the whole gate and fails it in a census that places nothing, and a test fails on that floor.
 
 **Two versions, on two clocks.** The colour system's is the spec's `[system]` table: what a tag
 means, what both registries publish, what `TOKEN-POLICY.md` governs. The compiler's is
