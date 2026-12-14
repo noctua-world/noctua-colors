@@ -40,13 +40,17 @@
 //! directory nested inside** — an editor's, where `cargo.targetDir` puts it —
 //! is neither, and is left alone. The sweep holds cargo's locks on each
 //! directory it removes from, in the order cargo takes them, so it never
-//! removes what a cargo running beside it is writing. And
+//! removes what a cargo running beside it is writing. **A unit started since
+//! this workspace's gate last wrote down what its builds use is left for the
+//! next sweep**, whatever built it, because cargo holds none of those locks
+//! while it runs what it built: a test run beside the sweep, this checkout's
+//! or another's sharing the directory, may be about to run it. And
 //! `cargo xtask build --sweep` is the sweep alone, which keeps this tool's own
 //! build as it is now beside what the records name.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use crate::ui;
@@ -67,11 +71,21 @@ pub(crate) struct Asked {
 /// asked.
 static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
 
+/// When this process first asked for a cargo.
+static BEGAN: OnceLock<SystemTime> = OnceLock::new();
+
+/// When this run began: when it first asked for a cargo, or now, where it
+/// has asked for none.
+fn began() -> SystemTime {
+    *BEGAN.get_or_init(SystemTime::now)
+}
+
 /// Notes a cargo the door has built, so a census can ask it again.
 ///
 /// **Once each**: `dev` builds the site again at every change, and a list
 /// that grew with every rebuild would be asked again whole at every rebuild.
 pub(crate) fn note(directory: &Path, args: &[&str], target: Option<&Path>) {
+    began();
     let asked = Asked {
         directory: directory.to_path_buf(),
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
@@ -650,6 +664,12 @@ fn filed_as(workspace: &Path) -> String {
     format!("{hash:016x}")
 }
 
+/// The record `name` of `workspace`, in the build directory `home`.
+fn record_of(home: &Path, workspace: &Path, name: &str) -> PathBuf {
+    home.join(RECORDS)
+        .join(format!("{name}.{}.json", filed_as(workspace)))
+}
+
 /// Writes `record` as the record `name` of `workspace`, in the build
 /// directory `home`.
 ///
@@ -665,9 +685,8 @@ fn write_record(
     let directory = home.join(RECORDS);
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("`{}` could not be made: {error}", directory.display()))?;
-    let file = format!("{name}.{}", filed_as(workspace));
-    let path = directory.join(format!("{file}.json"));
-    let partial = directory.join(format!("{file}.json.partial"));
+    let path = record_of(home, workspace, name);
+    let partial = path.with_extension("json.partial");
     std::fs::write(&partial, record.to_string())
         .map_err(|error| format!("`{}` could not be written: {error}", partial.display()))?;
     std::fs::rename(&partial, &path)
@@ -835,6 +854,9 @@ pub(crate) struct Swept {
     pub(crate) incremental: usize,
     /// Directories of cargo's earlier layout.
     pub(crate) legacy: usize,
+    /// Units no record keeps, started since the line [`since`] draws, which a
+    /// cargo beside the sweep may yet run: left for the next sweep.
+    pub(crate) left: usize,
     /// The bytes their files held that no other link holds.
     pub(crate) bytes: u64,
 }
@@ -925,7 +947,8 @@ struct Unit {
     started: Option<SystemTime>,
     /// The compiler its fingerprints name, where they name one.
     compiler: Option<u64>,
-    /// Whether a record keeps it under this compiler.
+    /// Whether the sweep keeps it: a record keeps it under this compiler, or
+    /// it was started since the line [`since`] draws.
     kept: bool,
 }
 
@@ -1034,7 +1057,9 @@ fn remove(path: &Path, bytes: &mut u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Sweeps one profile's directory, holding cargo's locks on it.
+/// Sweeps one profile's directory, holding cargo's locks on it, of every
+/// unit `kept` does not name under `compiler` and that was started before
+/// `since`.
 ///
 /// # Errors
 ///
@@ -1043,6 +1068,7 @@ fn sweep_one(
     profile: &Path,
     kept: &BTreeSet<PathBuf>,
     compiler: u64,
+    since: SystemTime,
     swept: &mut Swept,
 ) -> Result<(), String> {
     let _held = hold(profile)?;
@@ -1082,11 +1108,17 @@ fn sweep_one(
         }
         for directory in children.into_iter().filter(|child| is_a_unit(child)) {
             let its = compiler_of(&directory);
+            let began = started(&directory);
+            let named = kept.contains(&directory) && its == Some(compiler);
+            let lately = began.is_some_and(|began| began > since);
+            if lately && !named {
+                swept.left += 1;
+            }
             units.push(Unit {
                 named: crate_of(&directory),
-                started: started(&directory),
+                started: began,
                 compiler: its,
-                kept: kept.contains(&directory) && its == Some(compiler),
+                kept: named || lately,
                 directory,
             });
         }
@@ -1135,8 +1167,9 @@ fn sweep_one(
 
 /// Sweeps every profile of the build directories `workspace`'s records in
 /// `home` were built in of what the records of the compiler `rustc` there do
-/// not keep, where `targets` are the targets the compiler knows; and removes
-/// the records of a workspace that is no longer there.
+/// not keep and was started before `since`, where `targets` are the targets
+/// the compiler knows; and removes the records of a workspace that is no
+/// longer there.
 ///
 /// # Errors
 ///
@@ -1146,14 +1179,16 @@ fn sweep(
     workspace: &Path,
     rustc: &str,
     targets: &BTreeSet<String>,
+    since: SystemTime,
 ) -> Result<Swept, String> {
-    swept_but(&kept(home, workspace, rustc)?, targets)
+    swept_but(&kept(home, workspace, rustc)?, targets, since)
 }
 
 /// The sweep alone: what the records in `home` keep for `workspace` and the
 /// compiler `rustc`, and what `tool` uses now, asked of cargo again; every
 /// other unit of the build directories the records name goes, where
-/// `targets` are the targets the compiler knows.
+/// `targets` are the targets the compiler knows, but what was started since
+/// the line [`since`] draws for a run that `began` then.
 ///
 /// **The running tool's build as it is now**, which `cargo xtask` made before
 /// this tool started and which no record names where its units moved since
@@ -1173,7 +1208,9 @@ fn alone(
     rustc: &str,
     targets: &BTreeSet<String>,
     tool: &Asked,
+    began: SystemTime,
 ) -> Result<Swept, String> {
+    let since = since(home, workspace, began);
     let mut kept = kept(home, workspace, rustc)?;
     let its = census(std::slice::from_ref(tool))?;
     if its
@@ -1187,17 +1224,18 @@ fn alone(
         ));
     }
     kept.units.extend(its.units);
-    swept_but(&kept, targets)
+    swept_but(&kept, targets, since)
 }
 
 /// Sweeps every profile of the build directories `kept` names of every unit
-/// it does not keep under its compiler, where `targets` are the targets the
-/// compiler knows; and removes the records it found stale.
+/// it does not keep under its compiler and that was started before `since`,
+/// where `targets` are the targets the compiler knows; and removes the
+/// records it found stale.
 ///
 /// # Errors
 ///
 /// Returns what could not be locked or removed.
-fn swept_but(kept: &Kept, targets: &BTreeSet<String>) -> Result<Swept, String> {
+fn swept_but(kept: &Kept, targets: &BTreeSet<String>, since: SystemTime) -> Result<Swept, String> {
     for stale in &kept.stale {
         std::fs::remove_file(stale)
             .map_err(|error| format!("`{}` could not be removed: {error}", stale.display()))?;
@@ -1209,7 +1247,7 @@ fn swept_but(kept: &Kept, targets: &BTreeSet<String>) -> Result<Swept, String> {
         .flat_map(|build| profiles(build, targets))
         .collect();
     for profile in every {
-        sweep_one(&profile, &kept.units, kept.compiler, &mut swept)?;
+        sweep_one(&profile, &kept.units, kept.compiler, since, &mut swept)?;
     }
     Ok(swept)
 }
@@ -1233,6 +1271,49 @@ fn so_far(root: &Path) -> Vec<Asked> {
     asked
 }
 
+/// The line a sweep draws: a unit started since it is left for the next
+/// sweep, whatever built it and whether or not a record names it. When
+/// `workspace`'s gate last wrote down what its
+/// builds use in the build directory `home` — its `check` record — or when
+/// this run `began`, where that is earlier or there is no such record.
+///
+/// **Cargo holds none of the build directory's locks while it runs what it
+/// built**: measured, `cargo test` takes them to compile and lets them go
+/// before its first test binary starts. So a test run beside the sweep — this
+/// checkout's, or another's gate sharing the build directory — may be about
+/// to run a unit no record names, and the sweep would remove it from under
+/// it. A unit built since the gate last wrote its record is one such a cargo
+/// may have built; the next sweep removes it if no record names it by then.
+fn since(home: &Path, workspace: &Path, began: SystemTime) -> SystemTime {
+    std::fs::metadata(record_of(home, workspace, "check"))
+        .and_then(|metadata| metadata.modified())
+        .map_or(began, |written| written.min(began))
+}
+
+/// What `asked` uses written down as `workspace`'s `check` record in its
+/// build directory `home`, and the build directories swept of everything no
+/// record keeps, where `rustc` is the compiler, `targets` the targets it
+/// knows, and `began` when this run began.
+///
+/// **The line is drawn before the record is written**, from the record this
+/// one replaces.
+///
+/// # Errors
+///
+/// Returns why the census or the sweep refused.
+fn written_down_and_swept(
+    home: &Path,
+    workspace: &Path,
+    rustc: &str,
+    asked: &[Asked],
+    targets: &BTreeSet<String>,
+    began: SystemTime,
+) -> Result<Swept, String> {
+    let since = since(home, workspace, began);
+    record(home, workspace, "check", rustc, asked)?;
+    sweep(home, workspace, rustc, targets, since)
+}
+
 /// After a full `check` passes: what its builds use written down, and the
 /// build directories swept of everything no record names.
 ///
@@ -1240,10 +1321,16 @@ fn so_far(root: &Path) -> Vec<Asked> {
 ///
 /// Returns why the census or the sweep refused.
 pub(crate) fn after_a_passing_check(root: &Path) -> Result<(), String> {
+    let began = began();
     let home = of_the_workspace(root)?.build;
-    let rustc = the_compiler(root)?;
-    record(&home, root, "check", &rustc, &so_far(root))?;
-    say(&sweep(&home, root, &rustc, &the_targets(root)?)?);
+    say(&written_down_and_swept(
+        &home,
+        root,
+        &the_compiler(root)?,
+        &so_far(root),
+        &the_targets(root)?,
+        began,
+    )?);
     Ok(())
 }
 
@@ -1268,6 +1355,7 @@ pub(crate) fn after_a_build(root: &Path) -> Result<(), String> {
 ///
 /// Returns why nothing could be kept, or what could not be locked or removed.
 pub(crate) fn run(root: &Path) -> Result<(), String> {
+    let began = began();
     let home = of_the_workspace(root)?.build;
     say(&alone(
         &home,
@@ -1275,6 +1363,7 @@ pub(crate) fn run(root: &Path) -> Result<(), String> {
         &the_compiler(root)?,
         &the_targets(root)?,
         &this_tool(root),
+        began,
     )?);
     Ok(())
 }
@@ -1284,12 +1373,14 @@ fn say(swept: &Swept) {
     ui::ok(&format!(
         "the build directory holds what this tool's builds use: {} unit(s) of other builds, \
          {} of another compiler, {} incremental crate directory(ies) and {} of cargo's \
-         earlier layout removed, {} freed",
+         earlier layout removed, {} freed; {} unit(s) built since the gate last wrote its \
+         builds down, which a cargo beside this one may yet run, left for the next sweep",
         swept.other_builds,
         swept.another_compiler,
         swept.incremental,
         swept.legacy,
-        in_words(swept.bytes)
+        in_words(swept.bytes),
+        swept.left
     ));
 }
 
@@ -1314,7 +1405,8 @@ mod tests {
     use super::{
         Asked, Directories, THE_WINDOW, Unit, alone, census, crate_of, in_words,
         incremental_is_kept, is_a_unit, kept, last_session, package_of, placed, profiles, record,
-        replayed, sweep, the_compiler, the_same_file, the_targets, write_record,
+        record_of, replayed, since, sweep, the_compiler, the_same_file, the_targets, write_record,
+        written_down_and_swept,
     };
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
@@ -1792,7 +1884,8 @@ mod tests {
     }
 
     /// A copy of a live unit of `a` whose fingerprints name another compiler,
-    /// written down by a record of this one as `build`'s would be.
+    /// started an hour ago, as an earlier toolchain's was, and written down by
+    /// a record of this one as `build`'s would be.
     fn of_another_compiler(
         target: &Path,
         workspace: &Path,
@@ -1820,6 +1913,7 @@ mod tests {
                 std::fs::write(&path, json.to_string()).expect("a writable scratch");
             }
         }
+        started_at(&planted, SystemTime::now() - Duration::from_secs(3600));
         let names_it = serde_json::json!({
             "workspace": workspace,
             "rustc": rustc,
@@ -1863,6 +1957,9 @@ mod tests {
         let superseded = units_under(&target);
         let before = incremental_under(&target);
         a_workspace(root, "0.1.0");
+        // The run that sweeps begins after the generation before it was
+        // built, and no gate wrote its builds down before it: its line.
+        let began = SystemTime::now();
         ran(&gate);
         record(&target, root, "check", &rustc, &gate).expect("the census places every unit");
         let (live, compiler) = kept(&target, root, &rustc)
@@ -1903,7 +2000,7 @@ mod tests {
         );
 
         let targets = the_targets(root).expect("rustc answers");
-        let swept = sweep(&target, root, &rustc, &targets).expect("the sweep runs");
+        let swept = sweep(&target, root, &rustc, &targets, began).expect("the sweep runs");
 
         let missing: Vec<&PathBuf> = live.iter().filter(|unit| !unit.is_dir()).collect();
         assert!(
@@ -1962,18 +2059,21 @@ mod tests {
     /// Two runs of a gate with a change between them leave one generation:
     /// every unit under the build directory is one the second run uses, and
     /// there are as many units and incremental directories as the first left.
+    /// The line the second draws is the first's record, which the generation
+    /// before the change was built before.
     #[test]
     fn two_gates_with_a_change_between_them_leave_one_generation() {
         let scratch = Scratch::new("generation");
         let root = &scratch.root;
         let target = root.join("target");
         let rustc = the_compiler(root).expect("rustc answers");
+        let targets = the_targets(root).expect("rustc answers");
         a_workspace(root, "0.1.0");
         let gate = the_gate(root, &rustc, None);
+        let began = SystemTime::now();
         ran(&gate);
-        record(&target, root, "check", &rustc, &gate).expect("the census places every unit");
-        let targets = the_targets(root).expect("rustc answers");
-        sweep(&target, root, &rustc, &targets).expect("the sweep runs");
+        written_down_and_swept(&target, root, &rustc, &gate, &targets, began)
+            .expect("the census places every unit, and the sweep runs");
         let first = units_under(&target);
         let first_incremental = incremental_under(&target).len();
         let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("written");
@@ -1987,9 +2087,10 @@ mod tests {
                 ),
             )],
         );
+        let began = SystemTime::now();
         ran(&gate);
-        record(&target, root, "check", &rustc, &gate).expect("the census places every unit");
-        sweep(&target, root, &rustc, &targets).expect("the sweep runs");
+        let swept = written_down_and_swept(&target, root, &rustc, &gate, &targets, began)
+            .expect("the census places every unit, and the sweep runs");
         let second = units_under(&target);
         let live = kept(&target, root, &rustc)
             .expect("a record of this compiler")
@@ -2006,6 +2107,10 @@ mod tests {
             (second.len(), incremental_under(&target).len()),
             (first.len(), first_incremental),
             "two runs with a change between them left more than one generation"
+        );
+        assert_eq!(
+            swept.left, 0,
+            "the second run left units no cargo beside it built"
         );
         every_unit_is_fresh(&gate);
     }
@@ -2026,6 +2131,7 @@ mod tests {
         ran(&gate);
         let superseded = units_under(&build);
         a_workspace(root, "0.1.0");
+        let began = SystemTime::now();
         ran(&gate);
         // `.exe` on Windows, nothing elsewhere: cargo names the example it
         // uplifts by the target's convention.
@@ -2045,7 +2151,7 @@ mod tests {
             superseded.intersection(&live).count()
         );
         let targets = the_targets(root).expect("rustc answers");
-        let swept = sweep(&build, root, &rustc, &targets).expect("the sweep runs");
+        let swept = sweep(&build, root, &rustc, &targets, began).expect("the sweep runs");
         let missing: Vec<&PathBuf> = live.iter().filter(|unit| !unit.is_dir()).collect();
         assert!(
             missing.is_empty(),
@@ -2088,7 +2194,7 @@ mod tests {
         assert!(!its.is_empty(), "the editor's check built nothing");
         record(&target, root, "check", &rustc, &gate).expect("the census places every unit");
         let targets = the_targets(root).expect("rustc answers");
-        sweep(&target, root, &rustc, &targets).expect("the sweep runs");
+        sweep(&target, root, &rustc, &targets, SystemTime::now()).expect("the sweep runs");
         let lost: Vec<&PathBuf> = its.iter().filter(|unit| !unit.is_dir()).collect();
         assert!(
             lost.is_empty(),
@@ -2141,13 +2247,216 @@ mod tests {
             named.len()
         );
         for (root, _) in &workspaces {
-            sweep(&shared, root, &rustc, &targets).expect("the sweep runs");
+            sweep(&shared, root, &rustc, &targets, SystemTime::now()).expect("the sweep runs");
         }
         let lost: Vec<&PathBuf> = named.iter().filter(|unit| !unit.is_dir()).collect();
         assert!(
             lost.is_empty(),
             "a workspace's sweep removed units another sharing its build directory uses: {lost:?}"
         );
+    }
+
+    /// A test run beside the sweep — another checkout's gate sharing the
+    /// build directory — runs every test it built. Cargo holds none of the
+    /// build directory's locks while it runs what it built, so the sweep is
+    /// not kept waiting; the units that run built since the sweeping
+    /// workspace's gate last wrote its builds down are left for the next
+    /// sweep. Here that gate begins and ends while the other checkout's first
+    /// test is held, after every test of it was built: the line is the
+    /// record, and not when the gate began.
+    #[test]
+    fn a_test_run_beside_the_sweep_runs_every_test_it_built() {
+        let scratch = Scratch::new("beside");
+        let shared = scratch.root.join("shared");
+        let rustc = the_compiler(&scratch.root).expect("rustc answers");
+        let targets = the_targets(&scratch.root).expect("rustc answers");
+        let builds = |root: &Path| {
+            [asked(
+                root,
+                &["build", "--quiet", "-p", "b"],
+                &shared,
+                &shared,
+            )]
+        };
+        let one = scratch.root.join("one");
+        let other = scratch.root.join("other");
+        for (root, version) in [(&one, "0.1.0"), (&other, "0.2.0")] {
+            a_workspace(root, version);
+            ran(&builds(root));
+            record(&shared, root, "check", &rustc, &builds(root))
+                .expect("the census places every unit");
+        }
+        let running = scratch.root.join("running");
+        let go = scratch.root.join("go");
+        write(
+            &other,
+            &[(
+                "b/tests/a_first.rs",
+                &format!(
+                    "//! Run before `it`, and held until it is let go.\n\n#[test]\nfn held() \
+                     {{\n    std::fs::write({running:?}, \"\").expect(\"a writable \
+                     scratch\");\n    for _ in 0..12_000 {{\n        if \
+                     std::path::Path::new({go:?}).exists() {{\n            return;\n        \
+                     }}\n        std::thread::sleep(std::time::Duration::from_millis(10));\n    \
+                     }}\n    panic!(\"never let go\");\n}}\n"
+                ),
+            )],
+        );
+        let test = asked(&other, &["test", "--quiet", "-p", "b"], &shared, &shared);
+        let words: Vec<&str> = test.args.iter().map(String::as_str).collect();
+        let mut beside = crate::check::unnoted(&other, &words, test.target.as_deref())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("cargo runs");
+        let deadline = std::time::Instant::now() + Duration::from_secs(600);
+        while !running.exists() {
+            let ended = beside.try_wait().expect("cargo is waited for").is_some();
+            if ended || std::time::Instant::now() > deadline {
+                let _ = beside.kill();
+                let output = beside.wait_with_output().expect("cargo is waited for");
+                panic!(
+                    "the test run beside the sweep never reached its held test: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let began = SystemTime::now();
+        let swept = written_down_and_swept(&shared, &one, &rustc, &builds(&one), &targets, began);
+        let let_go = std::fs::write(&go, "");
+        let output = beside.wait_with_output().expect("cargo is waited for");
+        let_go.expect("a writable scratch");
+        let swept = swept.expect("the census places every unit, and the sweep runs");
+        assert!(
+            output.status.success(),
+            "the sweep removed what a test run beside it had yet to run: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            swept.left > 0,
+            "the sweep left nothing, so the run beside it built nothing to leave"
+        );
+    }
+
+    /// The line a sweep draws is when the gate last wrote its builds down —
+    /// its `check` record, which a `build` writing its own does not move —
+    /// or when the run began, where that is earlier or there is no record: a
+    /// gate of the same workspace beside this one writes the record after
+    /// this run began.
+    #[test]
+    fn the_line_is_the_gates_last_record_or_when_the_run_began() {
+        let scratch = Scratch::new("line");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let ago = |minutes: u64| SystemTime::now() - Duration::from_secs(minutes * 60);
+        let began = ago(10);
+        assert_eq!(
+            since(&target, root, began),
+            began,
+            "with no record the line is not when the run began"
+        );
+        // The time the file system keeps, which may be coarser than the
+        // clock's: a second, on some.
+        let written = |name: &str, at: SystemTime| -> SystemTime {
+            write_record(
+                &target,
+                root,
+                name,
+                &a_record_of(root, "this compiler", &[]),
+            )
+            .expect("a writable scratch");
+            let record = record_of(&target, root, name);
+            std::fs::File::options()
+                .write(true)
+                .open(&record)
+                .and_then(|file| file.set_modified(at))
+                .and_then(|()| std::fs::metadata(&record)?.modified())
+                .expect("a writable scratch")
+        };
+        let checked = written("check", ago(60));
+        written("build", ago(30));
+        assert_eq!(
+            since(&target, root, began),
+            checked,
+            "the line is not when the gate last wrote its builds down"
+        );
+        written("check", ago(1));
+        assert_eq!(
+            since(&target, root, began),
+            began,
+            "a record written after the run began moved the line past it"
+        );
+    }
+
+    /// The sweep alone leaves a unit started since the gate last wrote its
+    /// builds down and removes one started before it, though no record names
+    /// either: a test run beside it may be about to run the one, and the
+    /// other is a build no cargo has asked for since.
+    #[test]
+    fn the_sweep_alone_leaves_what_was_started_since_the_line() {
+        let scratch = Scratch::new("alone-line");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let profile = target.join("debug");
+        write(&profile, &[(".cargo-build-lock", "")]);
+        let ago = |minutes: u64| SystemTime::now() - Duration::from_secs(minutes * 60);
+        let before = a_unit(&profile, "a", "0123456789abcdef", 1);
+        started_at(&before, ago(120));
+        let since_then = a_unit(&profile, "a", "fedcba9876543210", 1);
+        started_at(&since_then, ago(30));
+        write_record(
+            &target,
+            root,
+            "check",
+            &a_record_of(root, "this compiler", &[]),
+        )
+        .expect("a writable scratch");
+        std::fs::File::options()
+            .write(true)
+            .open(record_of(&target, root, "check"))
+            .and_then(|record| record.set_modified(ago(60)))
+            .expect("a writable scratch");
+        // A tool asked as `metadata`, which builds nothing: the census asks
+        // no cargo again.
+        let nothing = Asked {
+            directory: root.clone(),
+            args: vec!["metadata".to_owned()],
+            target: None,
+        };
+        let swept = alone(
+            &target,
+            root,
+            "this compiler",
+            &BTreeSet::new(),
+            &nothing,
+            SystemTime::now(),
+        )
+        .expect("the sweep runs");
+        assert!(
+            since_then.is_dir(),
+            "the sweep alone removed a unit started since the gate last wrote its builds down"
+        );
+        assert!(
+            !before.exists(),
+            "the sweep alone kept a unit started before the line that no record names"
+        );
+        assert_eq!((swept.other_builds, swept.left), (1, 1));
+    }
+
+    /// Says `unit` was started at `at`, as cargo says it: the time of its
+    /// `invoked.timestamp`.
+    fn started_at(unit: &Path, at: SystemTime) {
+        let stamp = unit.join("fingerprint").join("invoked.timestamp");
+        std::fs::create_dir_all(stamp.parent().expect("a fingerprint directory"))
+            .expect("a writable scratch");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&stamp)
+            .and_then(|stamp| stamp.set_modified(at))
+            .expect("a writable scratch");
     }
 
     /// A unit planted at `profile` of `package`, named `hash`, whose
@@ -2225,7 +2534,13 @@ mod tests {
             if case == "no record at all" {
                 std::fs::remove_dir_all(target.join("nc-built")).expect("written");
             }
-            let refused = sweep(&target, root, "this compiler", &BTreeSet::new());
+            let refused = sweep(
+                &target,
+                root,
+                "this compiler",
+                &BTreeSet::new(),
+                SystemTime::now(),
+            );
             assert!(
                 refused.is_err_and(|why| why.contains("nothing is removed")),
                 "with {case} the sweep went on"
@@ -2254,8 +2569,14 @@ mod tests {
         write_record(&target, root, "check", &record).expect("a writable scratch");
         let record = a_record_of(&gone, "this compiler", &["debug/build/a/fedcba9876543210"]);
         write_record(&target, &gone, "check", &record).expect("a writable scratch");
-        let swept =
-            sweep(&target, root, "this compiler", &BTreeSet::new()).expect("the sweep runs");
+        let swept = sweep(
+            &target,
+            root,
+            "this compiler",
+            &BTreeSet::new(),
+            SystemTime::now(),
+        )
+        .expect("the sweep runs");
         assert!(
             ours.is_dir(),
             "the sweep removed a unit this workspace's record keeps"
@@ -2312,8 +2633,14 @@ mod tests {
         for (name, record) in &unnamed {
             std::fs::write(records.join(name), record.to_string()).expect("a writable scratch");
         }
-        let swept =
-            sweep(&target, root, "this compiler", &BTreeSet::new()).expect("the sweep runs");
+        let swept = sweep(
+            &target,
+            root,
+            "this compiler",
+            &BTreeSet::new(),
+            SystemTime::now(),
+        )
+        .expect("the sweep runs");
         assert!(
             ours.is_dir() && theirs.is_dir(),
             "the sweep removed a unit a record that names no workspace keeps"
@@ -2342,8 +2669,10 @@ mod tests {
 
     /// The sweep alone — `cargo xtask build --sweep` — keeps the running
     /// tool's build as it is now, which no record names once its units moved
-    /// after the last `check`: here a version moved, as `release` moves it,
-    /// and `b`'s binary is run as the alias runs this tool. Kept by the
+    /// after the last record: here a version moved, as `release` moves it,
+    /// after a `build` wrote down what it uses, and `b`'s binary is run as the
+    /// alias runs this tool. No gate wrote its builds down, so the line is
+    /// when the sweep began, after the alias built the tool: kept by the
     /// records alone, every unit that run was just built in would go.
     #[test]
     fn the_sweep_alone_keeps_this_tools_own_build_where_it_moved() {
@@ -2360,7 +2689,7 @@ mod tests {
         );
         a_workspace(root, "0.0.1");
         ran(std::slice::from_ref(&tool));
-        record(&target, root, "check", &rustc, std::slice::from_ref(&tool))
+        record(&target, root, "build", &rustc, std::slice::from_ref(&tool))
             .expect("the census places every unit");
         let recorded = kept(&target, root, &rustc)
             .expect("a record of this compiler")
@@ -2376,7 +2705,8 @@ mod tests {
              nothing moved",
             now.intersection(&recorded).count()
         );
-        let swept = alone(&target, root, &rustc, &targets, &tool).expect("the sweep runs");
+        let began = SystemTime::now();
+        let swept = alone(&target, root, &rustc, &targets, &tool, began).expect("the sweep runs");
         let lost: Vec<&PathBuf> = now.iter().filter(|unit| !unit.is_dir()).collect();
         assert!(
             lost.is_empty(),
@@ -2409,7 +2739,14 @@ mod tests {
             .expect("the census places every unit")
             .units;
         let profile = a_profile_to_sweep(root, &target, &rustc);
-        let refused = alone(&target, root, &rustc, &BTreeSet::new(), &tool);
+        let refused = alone(
+            &target,
+            root,
+            &rustc,
+            &BTreeSet::new(),
+            &tool,
+            SystemTime::now(),
+        );
         let lost: Vec<&PathBuf> = its.iter().filter(|unit| !unit.is_dir()).collect();
         assert!(
             refused
@@ -2629,7 +2966,15 @@ mod tests {
             }
             let sweeping = {
                 let target = target.clone();
-                std::thread::spawn(move || sweep(&target, &root, "a compiler", &BTreeSet::new()))
+                std::thread::spawn(move || {
+                    sweep(
+                        &target,
+                        &root,
+                        "a compiler",
+                        &BTreeSet::new(),
+                        SystemTime::now(),
+                    )
+                })
             };
             std::thread::sleep(Duration::from_millis(500));
             let waited = profile.join("deps").exists();
@@ -2689,7 +3034,15 @@ mod tests {
                 .collect();
             let sweeping = {
                 let target = target.clone();
-                std::thread::spawn(move || sweep(&target, &root, "a compiler", &BTreeSet::new()))
+                std::thread::spawn(move || {
+                    sweep(
+                        &target,
+                        &root,
+                        "a compiler",
+                        &BTreeSet::new(),
+                        SystemTime::now(),
+                    )
+                })
             };
             std::thread::sleep(Duration::from_millis(500));
             // The cargo goes on to its next lock, and finds it free only if
@@ -2774,7 +3127,13 @@ mod tests {
             profile: profile.clone(),
             removals: Vec::new(),
         }));
-        let swept = sweep(&target, root, "a compiler", &BTreeSet::new());
+        let swept = sweep(
+            &target,
+            root,
+            "a compiler",
+            &BTreeSet::new(),
+            SystemTime::now(),
+        );
         let watched = WATCHED.take().expect("watched until now");
         swept.expect("the sweep runs");
         let removed: BTreeSet<PathBuf> = watched

@@ -66,8 +66,10 @@ enum Command {
         /// Every unit no record of the last `check` or `build` names and this
         /// tool's own build does not use now, every unit of another compiler,
         /// the incremental directories of none and cargo's earlier layout,
-        /// each profile's removed under cargo's own lock. `check` does it
-        /// after a pass; this is the same step alone.
+        /// each profile's removed under cargo's own lock. What was built since
+        /// the last `check` wrote its record is left, as a cargo beside this
+        /// one may be about to run it. `check` does it after a pass; this is
+        /// the same step alone.
         #[arg(long, conflicts_with_all = ["no_site", "system"])]
         sweep: bool,
     },
