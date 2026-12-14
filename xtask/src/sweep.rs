@@ -1864,8 +1864,11 @@ mod tests {
         let superseded = units_under(&build);
         a_workspace(root, "0.1.0");
         ran(&gate);
+        // `.exe` on Windows, nothing elsewhere: cargo names the example it
+        // uplifts by the target's convention.
+        let example = format!("debug/examples/one{}", std::env::consts::EXE_SUFFIX);
         assert!(
-            units_under(&target).is_empty() && target.join("debug/examples/one").is_file(),
+            units_under(&target).is_empty() && target.join(&example).is_file(),
             "the builds did not keep their units apart from what they uplift"
         );
         record(&build, root, "check", &rustc, &gate).expect("the census places every unit");
