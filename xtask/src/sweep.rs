@@ -715,14 +715,15 @@ fn record(
 #[derive(Debug, Default)]
 struct Kept {
     /// Every unit a record of this compiler names: this workspace's, and
-    /// another's that shares the directory and wrote its own.
+    /// another's or another tool's that shares the directory and wrote its
+    /// own.
     units: BTreeSet<PathBuf>,
     /// The compiler their fingerprints name.
     compiler: u64,
     /// The build directories this workspace's records of this compiler were
     /// built in, which are the only ones it sweeps.
     directories: BTreeSet<PathBuf>,
-    /// The records of a workspace that is no longer there.
+    /// The records of a workspace they name and that is no longer there.
     stale: Vec<PathBuf>,
 }
 
@@ -732,7 +733,8 @@ struct Kept {
 /// **Another workspace's records keep its units too**, so two that share a
 /// build directory never remove each other's; but only this workspace's
 /// records name the directories it sweeps. A record of a workspace that is no
-/// longer there keeps nothing, and is said to be stale.
+/// longer there keeps nothing, and is said to be stale; one that names no
+/// workspace is never said to be, and keeps its units.
 ///
 /// # Errors
 ///
@@ -762,17 +764,20 @@ fn kept(home: &Path, workspace: &Path, rustc: &str) -> Result<Kept, String> {
             .map_err(|error| format!("`{}` could not be read: {error}", path.display()))?;
         let json: serde_json::Value = serde_json::from_str(&text)
             .map_err(|error| format!("`{}` is not a record: {error}", path.display()))?;
-        let still_there = json["workspace"]
+        // **Only a workspace the record names, and that is not there, makes it
+        // stale.** A record that names none — another tool's sharing the build
+        // directory, which writes no such key — cannot be shown to be of
+        // something gone, and keeps what it names.
+        let gone = json["workspace"]
             .as_str()
-            .is_some_and(|workspace| Path::new(workspace).is_dir());
-        if !mine && !still_there {
+            .is_some_and(|workspace| !Path::new(workspace).is_dir());
+        if !mine && gone {
             kept.stale.push(path);
             continue;
         }
         if json["rustc"].as_str() != Some(rustc) {
             continue;
         }
-        compilers.insert(json["compiler"].as_u64());
         let named = |key: &str| -> Vec<PathBuf> {
             json[key]
                 .as_array()
@@ -782,7 +787,15 @@ fn kept(home: &Path, workspace: &Path, rustc: &str) -> Result<Kept, String> {
                 .map(|written| lexical(&home.join(written)))
                 .collect()
         };
-        kept.units.extend(named("units"));
+        let units = named("units");
+        // **A record that keeps no unit and names no compiler has nothing to
+        // agree on**, and is passed over: such a tool writes one for a verb
+        // that starts no cargo.
+        let compiler = json["compiler"].as_u64();
+        if compiler.is_some() || !units.is_empty() {
+            compilers.insert(compiler);
+        }
+        kept.units.extend(units);
         if mine {
             of_ours = true;
             kept.directories.extend(named("directories"));
@@ -2093,6 +2106,59 @@ mod tests {
             records, 1,
             "the record of a workspace no longer there is kept"
         );
+    }
+
+    /// A record that names no workspace keeps what it names, and stays: a
+    /// tool sharing the build directory that writes its records as
+    /// `<verb>.json`, `rustc`, `compiler` and `units` alone — one of a verb
+    /// that starts no cargo naming no unit and no compiler — is not shown to
+    /// be gone by a key it never writes.
+    #[test]
+    fn a_record_that_names_no_workspace_keeps_its_units_and_stays() {
+        let scratch = Scratch::new("unnamed");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let profile = target.join("debug");
+        write(&profile, &[(".cargo-build-lock", "")]);
+        let ours = a_unit(&profile, "a", "0123456789abcdef", 1);
+        let theirs = a_unit(&profile, "a", "fedcba9876543210", 1);
+        let record = a_record_of(root, "this compiler", &["debug/build/a/0123456789abcdef"]);
+        write_record(&target, root, "check", &record).expect("a writable scratch");
+        let records = target.join("nc-built");
+        let unnamed = [
+            (
+                "check.json",
+                serde_json::json!({
+                    "rustc": "this compiler",
+                    "compiler": 1,
+                    "units": ["debug/build/a/fedcba9876543210"],
+                }),
+            ),
+            (
+                "docs.json",
+                serde_json::json!({
+                    "rustc": "this compiler",
+                    "compiler": null,
+                    "units": [],
+                }),
+            ),
+        ];
+        for (name, record) in &unnamed {
+            std::fs::write(records.join(name), record.to_string()).expect("a writable scratch");
+        }
+        let swept =
+            sweep(&target, root, "this compiler", &BTreeSet::new()).expect("the sweep runs");
+        assert!(
+            ours.is_dir() && theirs.is_dir(),
+            "the sweep removed a unit a record that names no workspace keeps"
+        );
+        assert_eq!(swept.other_builds, 0);
+        for (name, _) in &unnamed {
+            assert!(
+                records.join(name).is_file(),
+                "`{name}`, which names no workspace, was removed as a record of one no longer there"
+            );
+        }
     }
 
     /// What a census asks again includes this tool's own build, which

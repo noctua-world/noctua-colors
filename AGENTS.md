@@ -271,7 +271,8 @@ playground `check` does not build survives it. Then every profile of the build d
 builds used — a build directory's own, and a target's under it — each under cargo's own locks,
 loses every unit no record of this compiler names, every unit whose fingerprint names another
 compiler, every incremental directory of no unit kept, and the layout cargo wrote before units
-had directories of their own; and a record of a checkout no longer there keeps nothing and goes.
+had directories of their own; and a record of a checkout no longer there keeps nothing and goes,
+while one that names no checkout — another tool's sharing the directory — keeps what it names.
 `--colors-only` writes nothing down and sweeps nothing. `cargo xtask build --sweep` is the sweep
 alone, keeping what the last records name. A build this tool did not make in a directory it
 sweeps — an editor's `cargo check` sharing it, a hand-run `cargo build`, another project's sharing
