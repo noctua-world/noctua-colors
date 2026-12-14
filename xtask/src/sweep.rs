@@ -1855,6 +1855,7 @@ mod tests {
                 &[
                     "build",
                     "--quiet",
+                    "--message-format=json-render-diagnostics",
                     "--package",
                     "w",
                     "--target",
@@ -3256,6 +3257,83 @@ fn held() {{
             !release.is_empty() && release.iter().all(|unit| unit.is_dir()),
             "the gate's sweep removed the release build the build's record names: {release:?}"
         );
+    }
+
+    /// `build` hands wasm-bindgen the module cargo built, wherever cargo built
+    /// it: `CARGO_TARGET_DIR` and `build.target-dir` each move the build out
+    /// of `target/`, where a module an earlier build left is not this build's
+    /// and would be bound in its place without a word. Here the module is
+    /// `w`'s, compiled as `noctua-wasm` is. Each move is asked in a process of
+    /// its own, as `cargo xtask` runs, its environment that move's alone.
+    #[test]
+    fn the_playground_is_read_where_cargo_built_it() {
+        const IN: &str = "NOCTUA_COLORS_PLAYGROUND_IN";
+        const MOVED_TO: &str = "NOCTUA_COLORS_PLAYGROUND_MOVED_TO";
+        if let (Some(root), Some(moved)) = (std::env::var_os(IN), std::env::var_os(MOVED_TO)) {
+            let module =
+                crate::wasm::compile(Path::new(&root), "w").unwrap_or_else(|why| panic!("{why}"));
+            let canonical = |path: &Path| {
+                std::fs::canonicalize(path)
+                    .unwrap_or_else(|error| panic!("`{}` is not there: {error}", path.display()))
+            };
+            assert!(
+                canonical(&module).starts_with(canonical(Path::new(&moved))),
+                "`build` hands wasm-bindgen `{}`, not the module cargo built in `{}`",
+                module.display(),
+                Path::new(&moved).display()
+            );
+            return;
+        }
+        let scratch = Scratch::new("playground-read");
+        let root = &scratch.root;
+        a_workspace(root, "0.1.0");
+        write(
+            root,
+            &[(
+                "target/wasm32-unknown-unknown/release/w.wasm",
+                "an earlier build's module",
+            )],
+        );
+        let this = format!(
+            "{}::the_playground_is_read_where_cargo_built_it",
+            module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, path)| path)
+        );
+        for (how, moved, configured) in [
+            ("CARGO_TARGET_DIR", root.join("moved"), false),
+            ("build.target-dir", root.join("configured"), true),
+        ] {
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("this test's binary"));
+            child
+                .args([this.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(IN, root)
+                .env(MOVED_TO, &moved)
+                .env("CARGO_BUILD_BUILD_DIR", &moved);
+            if configured {
+                write(
+                    root,
+                    &[(
+                        ".cargo/config.toml",
+                        "[build]\ntarget-dir = \"configured\"\n",
+                    )],
+                );
+                child
+                    .env_remove("CARGO_TARGET_DIR")
+                    .env_remove("CARGO_BUILD_TARGET_DIR");
+            } else {
+                child.env("CARGO_TARGET_DIR", &moved);
+            }
+            let run = child.output().expect("this test's binary runs");
+            assert!(
+                run.status.success(),
+                "with {how} moving the target directory, `build` did not read the module cargo \
+                 built: {}{}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
     }
 
     /// The sweep alone — `cargo xtask build --sweep` — keeps the running

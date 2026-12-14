@@ -298,10 +298,13 @@ environment). Every cargo a step adds goes through the door, or the sweep remove
 next run builds them again; a test fails on a cargo this tool starts any other way. The generated
 crate and `examples/consumer-rust` build into `generated-crate/` and `examples/` inside the target
 directory, wherever `CARGO_TARGET_DIR` moves it, and the record names the build directories they
-used, so the sweep reaches them. **xtask's `rust-version` is the cargo whose build directory the
-census reads**, 1.100, the first to give each unit a directory of its own; under a lower floor an
-earlier cargo runs the whole gate and fails it in a census that places nothing, and a test fails on
-that floor.
+used, so the sweep reaches them. What a step reads of a build — the playground's module, which
+`build` hands wasm-bindgen — it takes where cargo reports it wrote it, never from a path under the
+default target directory: a module an earlier build left there is not this build's, and a test
+fails where the read does not follow a target directory `CARGO_TARGET_DIR` or `build.target-dir`
+moves. **xtask's `rust-version` is the cargo whose build directory the census reads**, 1.100, the
+first to give each unit a directory of its own; under a lower floor an earlier cargo runs the whole
+gate and fails it in a census that places nothing, and a test fails on that floor.
 
 **Two versions, on two clocks.** The colour system's is the spec's `[system]` table: what a tag
 means, what both registries publish, what `TOKEN-POLICY.md` governs. The compiler's is
