@@ -807,7 +807,8 @@ struct Kept {
 /// build directory never remove each other's; but only this workspace's
 /// records name the directories it sweeps. A record of a workspace that is no
 /// longer there keeps nothing, and is said to be stale; one that names no
-/// workspace is never said to be, and keeps its units.
+/// workspace is never said to be, and keeps its units. One gone by the time it
+/// is read keeps nothing either.
 ///
 /// # Errors
 ///
@@ -833,8 +834,18 @@ fn kept(home: &Path, workspace: &Path, rustc: &str) -> Result<Kept, String> {
             .and_then(std::ffi::OsStr::to_str)
             .and_then(|stem| stem.rsplit_once('.'))
             .is_some_and(|(_, filed)| filed == ours);
-        let text = std::fs::read_to_string(&path)
-            .map_err(|error| format!("`{}` could not be read: {error}", path.display()))?;
+        #[cfg(test)]
+        tests::before_reading(&path);
+        // **A record gone since it was listed keeps nothing**, as a stale one
+        // keeps nothing: another sweep sharing the build directory found it
+        // stale and removed it in between.
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!("`{}` could not be read: {error}", path.display()));
+            }
+        };
         let json: serde_json::Value = serde_json::from_str(&text)
             .map_err(|error| format!("`{}` is not a record: {error}", path.display()))?;
         // **Only a workspace the record names, and that is not there, makes it
@@ -1359,13 +1370,25 @@ fn alone(
 /// where `targets` are the targets the compiler knows; and removes the
 /// records it found stale.
 ///
+/// **A stale record already gone is what removing it was for**: two sweeps
+/// sharing the build directory may both have found it stale, and the second
+/// to remove it finds it removed.
+///
 /// # Errors
 ///
 /// Returns what could not be locked or removed.
 fn swept_but(kept: &Kept, targets: &BTreeSet<String>, since: SystemTime) -> Result<Swept, String> {
     for stale in &kept.stale {
-        std::fs::remove_file(stale)
-            .map_err(|error| format!("`{}` could not be removed: {error}", stale.display()))?;
+        match std::fs::remove_file(stale) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "`{}` could not be removed: {error}",
+                    stale.display()
+                ));
+            }
+        }
     }
     let mut swept = Swept::default();
     let every: BTreeSet<PathBuf> = kept
@@ -1593,8 +1616,8 @@ mod tests {
     use super::{
         Asked, Directories, THE_WINDOW, Unit, alone, census, crate_of, in_words,
         incremental_is_kept, is_a_unit, kept, last_session, package_of, placed, profiles, record,
-        record_of, replayed, since, sweep, the_compiler, the_same_file, the_targets, write_record,
-        written_down_and_swept,
+        record_of, replayed, since, sweep, swept_but, the_compiler, the_same_file, the_targets,
+        write_record, written_down_and_swept,
     };
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
@@ -3253,6 +3276,99 @@ fn held() {{
                 "`{name}`, which names no workspace, was removed as a record of one no longer there"
             );
         }
+    }
+
+    /// Two sweeps sharing a build directory that both found the record of a
+    /// checkout no longer there stale both run: the second to remove it finds
+    /// it removed, which is what it was removing it for.
+    #[test]
+    fn two_sweeps_that_found_one_record_stale_both_run() {
+        let scratch = Scratch::new("stale-twice");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let profile = target.join("debug");
+        write(&profile, &[(".cargo-build-lock", "")]);
+        let ours = a_unit(&profile, "a", "0123456789abcdef", 1);
+        let theirs = a_unit(&profile, "a", "fedcba9876543210", 1);
+        let gone = root.join("moved away");
+        let record = a_record_of(root, "this compiler", &["debug/build/a/0123456789abcdef"]);
+        write_record(&target, root, "check", &record).expect("a writable scratch");
+        let record = a_record_of(&gone, "this compiler", &["debug/build/a/fedcba9876543210"]);
+        write_record(&target, &gone, "check", &record).expect("a writable scratch");
+        let stale = record_of(&target, &gone, "check");
+        let first = kept(&target, root, "this compiler").expect("the records are read");
+        let second = kept(&target, root, "this compiler").expect("the records are read");
+        assert_eq!(
+            (&first.stale, &second.stale),
+            (&vec![stale.clone()], &vec![stale.clone()]),
+            "the two sweeps did not both find the record of a checkout no longer there stale"
+        );
+        for (which, kept) in [("first", &first), ("second", &second)] {
+            swept_but(kept, &BTreeSet::new(), SystemTime::now()).unwrap_or_else(|why| {
+                panic!("the {which} sweep to remove the stale record failed: {why}")
+            });
+        }
+        assert!(!stale.exists(), "the stale record outlived both sweeps");
+        assert!(
+            ours.is_dir() && !theirs.exists(),
+            "the sweeps did not keep what this workspace's record names and remove the rest"
+        );
+    }
+
+    std::thread_local! {
+        /// The record the test on this thread removes just before
+        /// [`super::kept`] reads it, where it removes one.
+        static VANISHING: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called by [`super::kept`] before it reads the record `path`. Where the
+    /// test on this thread has `path` vanish, it is removed now, as another
+    /// sweep sharing the build directory removes a stale record between this
+    /// one's listing it and reading it.
+    pub(super) fn before_reading(path: &Path) {
+        VANISHING.with_borrow_mut(|vanishing| {
+            if vanishing.as_deref() == Some(path) {
+                std::fs::remove_file(path).expect("a record listed a moment ago");
+                *vanishing = None;
+            }
+        });
+    }
+
+    /// A record gone between the listing of the records and its reading keeps
+    /// nothing, and fails nothing: another sweep sharing the build directory
+    /// found it stale and removed it in between.
+    #[test]
+    fn a_record_gone_once_listed_keeps_nothing() {
+        let scratch = Scratch::new("vanished");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let gone = root.join("moved away");
+        let record = a_record_of(root, "this compiler", &["debug/build/a/0123456789abcdef"]);
+        write_record(&target, root, "check", &record).expect("a writable scratch");
+        let record = a_record_of(&gone, "this compiler", &["debug/build/a/fedcba9876543210"]);
+        write_record(&target, &gone, "check", &record).expect("a writable scratch");
+        let vanished = record_of(&target, &gone, "check");
+        VANISHING.set(Some(vanished.clone()));
+        let read = kept(&target, root, "this compiler");
+        let unread = VANISHING.take();
+        assert_eq!(
+            unread,
+            None,
+            "the sweep never came to read `{}`",
+            vanished.display()
+        );
+        let read = read.unwrap_or_else(|why| {
+            panic!("a record gone between its listing and its reading failed the sweep: {why}")
+        });
+        assert_eq!(
+            (read.units, read.stale),
+            (
+                BTreeSet::from([target.join("debug/build/a/0123456789abcdef")]),
+                Vec::new()
+            ),
+            "a record gone between its listing and its reading kept its units or was found stale"
+        );
     }
 
     /// What a census asks again includes this tool's own build, which
