@@ -1003,18 +1003,19 @@ const NFS: [&str; 2] = ["nfs", "nfs4"];
 fn file_system_of(directory: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt as _;
     let device = std::fs::metadata(directory).ok()?.dev();
-    let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    mounted_as(&mounts, device).map(str::to_owned)
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo");
+    #[cfg(test)]
+    let mounts = tests::as_the_mount_table_reads(mounts, device);
+    mounted_as(&mounts.ok()?, device).map(str::to_owned)
 }
 
 /// The type `mounts`, a table in the form of `/proc/self/mountinfo`, gives the
-/// file system of `device`, a number as glibc's `makedev` makes one of a
-/// major and a minor: of the first mount whose third field is that
-/// `major:minor`, the field after the `-` that ends its optional fields.
+/// file system of `device`: of the first mount whose third field is the
+/// device's `major:minor` ([`major_and_minor`]), the field after the `-` that
+/// ends its optional fields.
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 fn mounted_as(mounts: &str, device: u64) -> Option<&str> {
-    let major = ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0x0fff);
-    let minor = ((device >> 12) & 0xffff_ff00) | (device & 0x00ff);
+    let (major, minor) = major_and_minor(device);
     mounts.lines().find_map(|mount| {
         let mut fields = mount.split_ascii_whitespace();
         let (its_major, its_minor) = fields.nth(2)?.split_once(':')?;
@@ -1025,6 +1026,16 @@ fn mounted_as(mounts: &str, device: u64) -> Option<&str> {
         // fields, ended by `-`, and then the type.
         fields.skip(3).skip_while(|field| *field != "-").nth(1)
     })
+}
+
+/// The major and the minor of `device`, a number as glibc's `makedev` makes
+/// one of them, as glibc's `major` and `minor` read them.
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+fn major_and_minor(device: u64) -> (u64, u64) {
+    (
+        ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0x0fff),
+        ((device >> 12) & 0xffff_ff00) | (device & 0x00ff),
+    )
 }
 
 /// Whether `error`, from trying one of cargo's locks, says the file system
@@ -1064,10 +1075,7 @@ fn keeps_no_locks(error: &std::io::Error) -> bool {
 /// other reason — off an NFS mount, `ENOLCK` and `EBADF` among them, which
 /// cargo refuses as well.
 fn hold(profile: &Path) -> Result<Vec<std::fs::File>, String> {
-    let nfs = on_nfs(profile);
-    #[cfg(test)]
-    let nfs = tests::as_cargo_reads_the_file_system(nfs);
-    if nfs {
+    if on_nfs(profile) {
         ui::detail(&format!(
             "`{}` is on an NFS mount, where cargo tries none of its locks, and the sweep tries \
              none either",
@@ -4498,8 +4506,11 @@ fn held() {{
     /// A file system a test plays for [`super::hold`].
     #[derive(Clone, Copy, Debug)]
     struct Played {
-        /// Whether cargo reads it as an NFS mount.
-        nfs: bool,
+        /// The type of the mount the system's mount table gives it, or none
+        /// where the table names no mount of its device. Read on Linux with
+        /// glibc alone, where cargo reads an NFS mount by its type.
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        mounted_as: Option<&'static str>,
         /// What it answers a lock with.
         answers: Answer,
     }
@@ -4525,11 +4536,27 @@ fn held() {{
         static TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    /// Called by [`super::hold`] with whether cargo reads the profile as on an
-    /// NFS mount: where the test on this thread plays a file system, whether
-    /// cargo reads that one as one instead.
-    pub(super) fn as_cargo_reads_the_file_system(nfs: bool) -> bool {
-        PLAYED.get().map_or(nfs, |played| played.nfs)
+    /// Called by [`super::file_system_of`] with what reading the system's
+    /// mount table gave and the device it looks up there: where the test on
+    /// this thread plays a file system, a table that mounts that device as
+    /// the played type instead, or, where it plays none, mounts another
+    /// device alone, as an NFS mount.
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    pub(super) fn as_the_mount_table_reads(
+        read: std::io::Result<String>,
+        device: u64,
+    ) -> std::io::Result<String> {
+        let Some(played) = PLAYED.get() else {
+            return read;
+        };
+        let (major, minor) = super::major_and_minor(device);
+        Ok(match played.mounted_as {
+            Some(kind) => format!("1 1 {major}:{minor} / / rw shared:1 - {kind} played rw\n"),
+            None => format!(
+                "1 1 {major}:{} / / rw shared:1 - nfs4 server:/ rw\n",
+                minor + 1
+            ),
+        })
     }
 
     /// Called by [`super::hold`] with what trying a lock on `file` gave: where
@@ -4605,7 +4632,8 @@ fn held() {{
             let target = root.join("target");
             let profile = a_profile_to_sweep(root, &target, "a compiler");
             PLAYED.set(Some(Played {
-                nfs: false,
+                #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+                mounted_as: Some("ext4"),
                 answers: Answer::Every(code),
             }));
             let swept = sweep(
@@ -4646,51 +4674,104 @@ fn held() {{
         }
     }
 
-    /// Where cargo reads the file system as an NFS mount the sweep tries none
-    /// of cargo's locks, as cargo tries none there, and removes what it
-    /// removes elsewhere, whatever a lock there would be answered with —
-    /// `EBADF`, as Linux's NFS client answers an exclusive lock on a file open
-    /// only for reading, or `ENOLCK`, where no lock daemon runs. Found by
-    /// review: the sweep tried them, so on a Linux NFS mount, where cargo
-    /// builds without them, every gate that passed exited 1 with `Bad file
-    /// descriptor` and swept nothing, and the build directory grew without
-    /// end.
+    /// Where cargo reads the file system as an NFS mount — the system's mount
+    /// table gives it as `nfs` or `nfs4` — the sweep tries none of cargo's
+    /// locks, as cargo tries none there, and removes what it removes
+    /// elsewhere, whatever a lock there would be answered with — `EBADF`, as
+    /// Linux's NFS client answers an exclusive lock on a file open only for
+    /// reading, or `ENOLCK`, where no lock daemon runs. Found by review: the
+    /// sweep tried them, so on a Linux NFS mount, where cargo builds without
+    /// them, every gate that passed exited 1 with `Bad file descriptor` and
+    /// swept nothing, and the build directory grew without end.
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     #[test]
     fn the_sweep_tries_no_locks_where_cargo_reads_an_nfs_mount() {
-        for &(code, named, _) in ANSWERED {
-            let scratch = Scratch::new("nfs");
-            let root = &scratch.root;
-            let target = root.join("target");
-            let profile = a_profile_to_sweep(root, &target, "a compiler");
+        for mounted_as in ["nfs", "nfs4"] {
+            for &(code, named, _) in ANSWERED {
+                let scratch = Scratch::new("nfs");
+                let root = &scratch.root;
+                let target = root.join("target");
+                let profile = a_profile_to_sweep(root, &target, "a compiler");
+                PLAYED.set(Some(Played {
+                    mounted_as: Some(mounted_as),
+                    answers: Answer::Every(code),
+                }));
+                TRIED.set(0);
+                let swept = sweep(
+                    &target,
+                    root,
+                    "a compiler",
+                    &BTreeSet::new(),
+                    SystemTime::now(),
+                );
+                PLAYED.set(None);
+                let tried = TRIED.take();
+                let swept = swept.unwrap_or_else(|why| {
+                    panic!(
+                        "the sweep refused on an `{mounted_as}` mount answering `{named}`, where \
+                         cargo tries no lock and builds, so every gate that passes there fails: \
+                         {why}"
+                    )
+                });
+                assert_eq!(
+                    tried, 0,
+                    "the sweep tried cargo's locks on an `{mounted_as}` mount answering \
+                     `{named}`, where cargo tries none and `flock` may wait for ever"
+                );
+                assert_eq!(
+                    swept.legacy, 1,
+                    "on an `{mounted_as}` mount answering `{named}`"
+                );
+                assert!(
+                    !profile.join("deps").exists(),
+                    "the sweep left `deps` on an `{mounted_as}` mount answering `{named}`"
+                );
+            }
+        }
+    }
+
+    /// The sweep reads a profile as on an NFS mount, and tries none of
+    /// cargo's locks there, where the system's mount table gives the mount of
+    /// the profile's device as `nfs` or `nfs4`, and nowhere else: where it
+    /// gives another type — `nfsd`, the NFS server's own file system, among
+    /// them — or names no mount of that device, as for a subvolume of btrfs,
+    /// though it names an NFS mount of another, it tries and holds all three.
+    /// Found by review: the tests told the sweep whether the mount was NFS,
+    /// past the mount table, so a sweep that read no table, or took `nfs4`
+    /// for no NFS, passed every test, and on an `nfs4` mount tried locks
+    /// cargo tries none of and refused after every gate that passed.
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    #[test]
+    fn the_sweep_reads_an_nfs_mount_where_the_mount_table_gives_one() {
+        let scratch = Scratch::new("mounted-as");
+        let root = &scratch.root;
+        let profile = a_profile_to_sweep(root, &root.join("target"), "a compiler");
+        for (mounted_as, nfs) in [
+            (Some("nfs"), true),
+            (Some("nfs4"), true),
+            (Some("nfsd"), false),
+            (Some("zfs"), false),
+            (Some("ext4"), false),
+            (None, false),
+        ] {
             PLAYED.set(Some(Played {
-                nfs: true,
-                answers: Answer::Every(code),
+                mounted_as,
+                answers: Answer::OnlyOpenForWriting,
             }));
             TRIED.set(0);
-            let swept = sweep(
-                &target,
-                root,
-                "a compiler",
-                &BTreeSet::new(),
-                SystemTime::now(),
-            );
+            let held = super::hold(&profile);
             PLAYED.set(None);
             let tried = TRIED.take();
-            let swept = swept.unwrap_or_else(|why| {
-                panic!(
-                    "the sweep refused on an NFS mount answering `{named}`, where cargo tries \
-                     no lock and builds, so every gate that passes there fails: {why}"
-                )
+            let held = held.unwrap_or_else(|why| {
+                panic!("the sweep refused cargo's locks mounted as {mounted_as:?}: {why}")
             });
+            let locks = if nfs { 0 } else { 3 };
             assert_eq!(
-                tried, 0,
-                "the sweep tried cargo's locks on an NFS mount answering `{named}`, where cargo \
-                 tries none and `flock` may wait for ever"
-            );
-            assert_eq!(swept.legacy, 1, "on an NFS mount answering `{named}`");
-            assert!(
-                !profile.join("deps").exists(),
-                "the sweep left `deps` on an NFS mount answering `{named}`"
+                (tried, held.len()),
+                (locks, locks),
+                "mounted as {mounted_as:?}, the sweep tried and held cargo's locks as on {} \
+                 mount",
+                if nfs { "no NFS" } else { "an NFS" }
             );
         }
     }
@@ -4708,7 +4789,8 @@ fn held() {{
         let target = root.join("target");
         let profile = a_profile_to_sweep(root, &target, "a compiler");
         PLAYED.set(Some(Played {
-            nfs: false,
+            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+            mounted_as: Some("ext4"),
             answers: Answer::OnlyOpenForWriting,
         }));
         TRIED.set(0);
@@ -4742,8 +4824,7 @@ fn held() {{
     /// A file system's type is read from the mount table by the device `stat`
     /// gives it, numbered as glibc numbers one — a device whose minor passes
     /// 255, as many an NFS mount's does, and one whose major passes 255 —
-    /// past optional fields of any number; both types of an NFS mount are
-    /// taken for one, and nothing else is; and the system's own table gives
+    /// past optional fields of any number; and the system's own table gives
     /// `/proc` as `proc`.
     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     #[test]
@@ -4763,11 +4844,6 @@ fn held() {{
             (45, None),
         ] {
             assert_eq!(super::mounted_as(mounts, device), kind, "device {device}");
-            assert_eq!(
-                kind.is_some_and(|kind| super::NFS.contains(&kind)),
-                kind.is_some_and(|kind| kind.starts_with("nfs")),
-                "`{kind:?}` is taken for NFS where it is not, or not where it is"
-            );
         }
         assert_eq!(
             super::file_system_of(Path::new("/proc")).as_deref(),
