@@ -10,12 +10,14 @@ One path dependency on `system/rust`, then `use`. No build script, no macro, no
 runtime — every color is a `const`.
 
 ```bash
-cargo run --manifest-path examples/consumer-rust/Cargo.toml --target-dir target/examples
+cargo run --manifest-path examples/consumer-rust/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/examples"
 ```
 
-From the repository root, into `target/examples/`, where `cargo xtask check` builds it: a
-`cargo run` inside `examples/consumer-rust` would start a build directory of its own there, which
-nothing sweeps.
+From the repository root, into `examples/` in the target directory, `target/` or wherever
+`CARGO_TARGET_DIR` puts it, which is where `cargo xtask check` builds it. Where a cargo
+configuration's `build.target-dir` moves the target directory instead, write that directory in
+place of `target`. A `cargo run` inside `examples/consumer-rust` would start a build directory of
+its own there, which nothing sweeps.
 
 It is run by `cargo xtask check`, not merely compiled: it asserts the neutral
 ramp is monotone in lightness, so running it tests the generated output rather
