@@ -490,11 +490,25 @@ fn one_compiler(units: &BTreeSet<PathBuf>) -> Result<Option<u64>, String> {
     Ok(compilers.into_iter().next())
 }
 
-/// When cargo last started a unit's compiler: its `invoked.timestamp`.
+/// When cargo last started a unit: the latest `invoked.timestamp` it keeps,
+/// written in its `fingerprint` as cargo starts a compiler, and in its `run`
+/// as cargo starts a build script it compiled.
+///
+/// **Both**: a build script's run keeps its own under `run` alone — measured,
+/// `build/anyhow/<hash>/run/invoked.timestamp` beside
+/// `fingerprint/run-build-script-build-script-build.json`, and no
+/// `fingerprint/invoked.timestamp`. Read from the fingerprint alone, a run
+/// started since the line would keep no time, the line would not leave it,
+/// and a test run beside the sweep would lose the `OUT_DIR` it reads.
 fn started(unit: &Path) -> Option<SystemTime> {
-    std::fs::metadata(unit.join("fingerprint").join("invoked.timestamp"))
-        .and_then(|metadata| metadata.modified())
-        .ok()
+    ["fingerprint", "run"]
+        .iter()
+        .filter_map(|kept_in| {
+            std::fs::metadata(unit.join(kept_in).join("invoked.timestamp"))
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        })
+        .max()
 }
 
 /// What the compiler in `root` answers to `args`.
@@ -980,7 +994,7 @@ struct Unit {
     directory: PathBuf,
     /// The crate it compiles, from the dependency file its compiler wrote.
     named: Option<String>,
-    /// When cargo last started its compiler.
+    /// When cargo last started it: its compiler, or a build script's run.
     started: Option<SystemTime>,
     /// The compiler its fingerprints name, where they name one.
     compiler: Option<u64>,
@@ -2371,12 +2385,14 @@ mod tests {
     }
 
     /// A test run beside the sweep — another checkout's gate sharing the
-    /// build directory — runs every test it built. Cargo holds none of the
-    /// build directory's locks while it runs what it built, so the sweep is
-    /// not kept waiting; the units that run built since the sweeping
-    /// workspace's gate last wrote its builds down are left for the next
-    /// sweep. Here that gate begins and ends while the other checkout's first
-    /// test is held, after every test of it was built: the line is the
+    /// build directory — runs every test it built, and reads what a build
+    /// script it ran wrote in its `OUT_DIR`. Cargo holds none of the build
+    /// directory's locks while it runs what it built, so the sweep is not
+    /// kept waiting; the units that run built and ran since the sweeping
+    /// workspace's gate last wrote its builds down — the build script's run
+    /// too, which keeps its time apart from a compiler's — are left for the
+    /// next sweep. Here that gate begins and ends while the other checkout's
+    /// first test is held, after every test of it was built: the line is the
     /// record, and not when the gate began.
     #[test]
     fn a_test_run_beside_the_sweep_runs_every_test_it_built() {
@@ -2402,19 +2418,43 @@ mod tests {
         }
         let running = scratch.root.join("running");
         let go = scratch.root.join("go");
+        let held = format!(
+            r#"//! Run before `it`, and held until it is let go; then it reads what
+//! `b`'s build script wrote in its `OUT_DIR`, as a test reads a file built
+//! for it.
+
+#[test]
+fn held() {{
+    std::fs::write({running:?}, "").expect("a writable scratch");
+    for _ in 0..12_000 {{
+        if std::path::Path::new({go:?}).exists() {{
+            let written =
+                std::fs::read_to_string(std::path::Path::new(env!("OUT_DIR")).join("written"));
+            assert_eq!(
+                written.ok().as_deref(),
+                Some("by the build script"),
+                "what the build script wrote went from under the run"
+            );
+            return;
+        }}
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }}
+    panic!("never let go");
+}}
+"#
+        );
         write(
             &other,
-            &[(
-                "b/tests/a_first.rs",
-                &format!(
-                    "//! Run before `it`, and held until it is let go.\n\n#[test]\nfn held() \
-                     {{\n    std::fs::write({running:?}, \"\").expect(\"a writable \
-                     scratch\");\n    for _ in 0..12_000 {{\n        if \
-                     std::path::Path::new({go:?}).exists() {{\n            return;\n        \
-                     }}\n        std::thread::sleep(std::time::Duration::from_millis(10));\n    \
-                     }}\n    panic!(\"never let go\");\n}}\n"
+            &[
+                (
+                    "b/build.rs",
+                    "fn main() {\n    let out = std::env::var_os(\"OUT_DIR\").expect(\"cargo \
+                     names one\");\n    std::fs::write(std::path::Path::new(&out).join(\"written\"), \
+                     \"by the build script\")\n        .expect(\"a writable OUT_DIR\");\n    \
+                     println!(\"cargo::rerun-if-changed=build.rs\");\n}\n",
                 ),
-            )],
+                ("b/tests/a_first.rs", &held),
+            ],
         );
         let test = asked(&other, &["test", "--quiet", "-p", "b"], &shared, &shared);
         let words: Vec<&str> = test.args.iter().map(String::as_str).collect();
@@ -2444,7 +2484,8 @@ mod tests {
         let swept = swept.expect("the census places every unit, and the sweep runs");
         assert!(
             output.status.success(),
-            "the sweep removed what a test run beside it had yet to run: {}",
+            "the sweep removed what a test run beside it had yet to run: {}{}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
@@ -2559,10 +2600,16 @@ mod tests {
     }
 
     /// Says `unit` was started at `at`, as cargo says it: the time of its
-    /// `invoked.timestamp`.
+    /// `invoked.timestamp`, under `run` where it is a build script's run, as
+    /// a copy of a live unit may be, and under `fingerprint` otherwise.
     fn started_at(unit: &Path, at: SystemTime) {
-        let stamp = unit.join("fingerprint").join("invoked.timestamp");
-        std::fs::create_dir_all(stamp.parent().expect("a fingerprint directory"))
+        let kept_in = if unit.join("run").is_dir() {
+            "run"
+        } else {
+            "fingerprint"
+        };
+        let stamp = unit.join(kept_in).join("invoked.timestamp");
+        std::fs::create_dir_all(stamp.parent().expect("a directory of the unit's"))
             .expect("a writable scratch");
         std::fs::OpenOptions::new()
             .write(true)
@@ -3063,12 +3110,13 @@ mod tests {
             "the checkout went back and the tool's units are not the ones it had there, apart \
              from those written down: {now:?}"
         );
-        // A build script's run keeps no time of its own, and the line leaves
-        // no unit that keeps none.
+        // Every unit keeps when it was started, a build script's run too, and
+        // the line leaves none started after it.
         assert!(
             now.iter()
-                .all(|unit| super::started(unit).is_none_or(|started| started < written)),
-            "cargo built the tool's units again after the gate's record, so its line leaves them"
+                .all(|unit| super::started(unit).is_some_and(|started| started < written)),
+            "a unit the tool uses keeps no start, or cargo built it again after the gate's \
+             record, so its line leaves it"
         );
         let swept = alone(&target, root, &rustc, &targets, &tool, SystemTime::now())
             .expect("the sweep runs");
