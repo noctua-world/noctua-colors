@@ -2332,9 +2332,13 @@ mod tests {
 
     /// Two workspaces sharing one build directory keep each other's units: a
     /// record is filed by workspace as well as by verb, so neither writes over
-    /// the other's, and each sweep keeps what both name.
+    /// the other's, and each sweep keeps what both name. Until one is no
+    /// longer there: the record the gate wrote names it, so the other's next
+    /// sweep removes that record and the units it alone kept. A record that
+    /// named no workspace would keep them for as long as the compiler stays,
+    /// and every checkout made and removed beside the directory would grow it.
     #[test]
-    fn two_workspaces_sharing_a_build_directory_keep_each_others_units() {
+    fn two_workspaces_sharing_a_build_directory_keep_each_others_units_until_one_goes() {
         let scratch = Scratch::new("shared");
         let shared = scratch.root.join("shared");
         let rustc = the_compiler(&scratch.root).expect("rustc answers");
@@ -2381,6 +2385,36 @@ mod tests {
         assert!(
             lost.is_empty(),
             "a workspace's sweep removed units another sharing its build directory uses: {lost:?}"
+        );
+        let [(one, _), (other, _)] = &workspaces;
+        let ours = census(&builds(one))
+            .expect("the census places every unit")
+            .units;
+        let theirs: BTreeSet<PathBuf> = census(&builds(other))
+            .expect("the census places every unit")
+            .units
+            .difference(&ours)
+            .cloned()
+            .collect();
+        assert!(
+            !theirs.is_empty(),
+            "the two workspaces' builds are the same units, so none is the other's alone"
+        );
+        std::fs::remove_dir_all(other).expect("a writable scratch");
+        sweep(&shared, one, &rustc, &targets, SystemTime::now()).expect("the sweep runs");
+        let outlived: Vec<&PathBuf> = theirs.iter().filter(|unit| unit.exists()).collect();
+        assert!(
+            outlived.is_empty(),
+            "units only a workspace no longer there named outlived the sweep: {outlived:?}"
+        );
+        assert!(
+            !record_of(&shared, other, "check").exists(),
+            "the record of a workspace no longer there outlived the sweep"
+        );
+        let lost: Vec<&PathBuf> = ours.iter().filter(|unit| !unit.is_dir()).collect();
+        assert!(
+            lost.is_empty(),
+            "the sweep removed units of the workspace still there: {lost:?}"
         );
     }
 
