@@ -53,7 +53,10 @@
 //! and the run fails with cargo's `could not execute process` until it is
 //! run again. And `cargo xtask build --sweep` is the sweep alone: it draws the
 //! gate's line, so it refuses where no gate has written its builds down, and
-//! keeps this tool's own build as it is now beside what the records name.
+//! keeps this tool's own build as it is now beside what the records name. **A
+//! tree that moved under a run** — a file saved while it ran, which does not
+//! build yet — makes a cargo the census asks again refuse; then nothing is
+//! written down or removed, and the verb that passed says so and still passes.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -337,9 +340,11 @@ struct Found {
 ///
 /// # Errors
 ///
-/// Returns that a cargo did not run again, or reported a unit nothing in the
-/// build directory is, or that two units name two compilers.
-fn census(asked: &[Asked]) -> Result<Found, String> {
+/// Returns that a cargo refused when it was asked again, which a tree that
+/// moved since it built makes it do, or that it could not be run, or
+/// reported a unit nothing in the build directory is, or that two units name
+/// two compilers.
+fn census(asked: &[Asked]) -> Result<Found, Unwritten> {
     let mut found = Found::default();
     for one in asked {
         let Some(again) = replayed(&one.args) else {
@@ -358,11 +363,11 @@ fn census(asked: &[Asked]) -> Result<Found, String> {
                 )
             })?;
         if !output.status.success() {
-            return Err(format!(
+            return Err(Unwritten::Moved(format!(
                 "`cargo {}` passed and refused when it was asked again for what it built:\n{}",
                 words.join(" "),
                 String::from_utf8_lossy(&output.stderr).trim()
-            ));
+            )));
         }
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -539,6 +544,35 @@ fn the_targets(root: &Path) -> Result<BTreeSet<String>, String> {
         .collect())
 }
 
+/// Why a census wrote nothing down.
+#[derive(Debug)]
+enum Unwritten {
+    /// A cargo the census started on the tree as it is now refused, where
+    /// the run's own cargos passed on the tree as it was: the tree moved
+    /// under the run — a source or a manifest saved while it ran, which does
+    /// not build yet — so what the run's builds used can no longer be asked.
+    /// Nothing is written down and nothing removed, and the next run that
+    /// passes writes it down.
+    Moved(String),
+    /// Anything else that kept the census from saying what the builds use, or
+    /// the record from being written: the census's own failure.
+    Refused(String),
+}
+
+impl From<String> for Unwritten {
+    fn from(why: String) -> Self {
+        Self::Refused(why)
+    }
+}
+
+impl From<Unwritten> for String {
+    fn from(unwritten: Unwritten) -> Self {
+        match unwritten {
+            Unwritten::Moved(why) | Unwritten::Refused(why) => why,
+        }
+    }
+}
+
 /// Where a cargo builds, as `cargo metadata` names it for that cargo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Directories {
@@ -591,17 +625,18 @@ fn configs(args: &[String]) -> Vec<String> {
 ///
 /// # Errors
 ///
-/// Returns why `cargo metadata` could not be read, or that it named no target
-/// directory.
-fn directories(command: &mut std::process::Command) -> Result<Directories, String> {
+/// Returns that `cargo metadata` refused, which a manifest saved since the
+/// run's cargos read it makes it do, or why it could not be read, or that it
+/// named no target directory.
+fn directories(command: &mut std::process::Command) -> Result<Directories, Unwritten> {
     let output = command
         .output()
         .map_err(|error| format!("`cargo metadata` did not run: {error}"))?;
     if !output.status.success() {
-        return Err(format!(
+        return Err(Unwritten::Moved(format!(
             "`cargo metadata` refused: {}",
             String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        )));
     }
     let json: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("`cargo metadata` did not answer in JSON: {error}"))?;
@@ -618,8 +653,8 @@ fn directories(command: &mut std::process::Command) -> Result<Directories, Strin
 ///
 /// # Errors
 ///
-/// Returns why `cargo metadata` could not be read.
-fn of_the_workspace(root: &Path) -> Result<Directories, String> {
+/// Returns why `cargo metadata` refused or could not be read.
+fn of_the_workspace(root: &Path) -> Result<Directories, Unwritten> {
     directories(&mut crate::check::cargo_command(root, &METADATA, None))
 }
 
@@ -628,8 +663,8 @@ fn of_the_workspace(root: &Path) -> Result<Directories, String> {
 ///
 /// # Errors
 ///
-/// Returns why `cargo metadata` could not be read.
-fn where_asked(one: &Asked) -> Result<Directories, String> {
+/// Returns why `cargo metadata` refused or could not be read.
+fn where_asked(one: &Asked) -> Result<Directories, Unwritten> {
     let configs = configs(&one.args);
     let words: Vec<&str> = METADATA
         .into_iter()
@@ -708,7 +743,7 @@ fn record(
     name: &str,
     rustc: &str,
     asked: &[Asked],
-) -> Result<usize, String> {
+) -> Result<usize, Unwritten> {
     let found = census(asked)?;
     let written_as = |path: &PathBuf| {
         path.strip_prefix(home)
@@ -1337,7 +1372,8 @@ fn since(home: &Path, workspace: &Path, began: SystemTime) -> SystemTime {
 ///
 /// # Errors
 ///
-/// Returns why the census or the sweep refused.
+/// Returns that the tree moved under the run, or why the census or the sweep
+/// refused.
 fn written_down_and_swept(
     home: &Path,
     workspace: &Path,
@@ -1345,30 +1381,45 @@ fn written_down_and_swept(
     asked: &[Asked],
     targets: &BTreeSet<String>,
     began: SystemTime,
-) -> Result<Swept, String> {
+) -> Result<Swept, Unwritten> {
     let since = since(home, workspace, began);
     record(home, workspace, "check", rustc, asked)?;
-    sweep(home, workspace, rustc, targets, since)
+    Ok(sweep(home, workspace, rustc, targets, since)?)
 }
 
 /// After a full `check` passes: what its builds use written down, and the
 /// build directories swept of everything no record names.
+///
+/// **A tree that moved under the run fails nothing**: the gate passed on the
+/// tree it built, and a file saved since, which does not build yet, is no
+/// verdict on it. Said, and nothing is written down or removed.
 ///
 /// # Errors
 ///
 /// Returns why the census or the sweep refused.
 pub(crate) fn after_a_passing_check(root: &Path) -> Result<(), String> {
     let began = began();
-    let home = of_the_workspace(root)?.build;
-    say(&written_down_and_swept(
-        &home,
-        root,
-        &the_compiler(root)?,
-        &so_far(root),
-        &the_targets(root)?,
-        began,
-    )?);
-    Ok(())
+    let swept = of_the_workspace(root).and_then(|at| {
+        written_down_and_swept(
+            &at.build,
+            root,
+            &the_compiler(root)?,
+            &so_far(root),
+            &the_targets(root)?,
+            began,
+        )
+    });
+    match swept {
+        Ok(swept) => {
+            say(&swept);
+            Ok(())
+        }
+        Err(Unwritten::Moved(why)) => {
+            moved(&why);
+            Ok(())
+        }
+        Err(Unwritten::Refused(why)) => Err(why),
+    }
 }
 
 /// After a `build` that built the site: what its builds use written down as
@@ -1379,15 +1430,34 @@ pub(crate) fn after_a_passing_check(root: &Path) -> Result<(), String> {
 /// gate's record and the sweep alone ask again. `dev` builds the site again
 /// at every change, from the tool it started with: asked again there, this
 /// tool's build would compile every edit to its sources inside a rebuild of
-/// the site, and fail the rebuild on one that does not compile yet.
+/// the site, and fail the rebuild on one that does not compile yet. **A tree
+/// that moved under the build fails nothing either**, as after a `check`:
+/// the site was built from the tree as it was.
 ///
 /// # Errors
 ///
 /// Returns why the census refused or the record could not be written.
 pub(crate) fn after_a_build(root: &Path) -> Result<(), String> {
-    let home = of_the_workspace(root)?.build;
-    record(&home, root, "build", &the_compiler(root)?, &noted())?;
-    Ok(())
+    let written = of_the_workspace(root)
+        .and_then(|at| record(&at.build, root, "build", &the_compiler(root)?, &noted()));
+    match written {
+        Ok(_) => Ok(()),
+        Err(Unwritten::Moved(why)) => {
+            moved(&why);
+            Ok(())
+        }
+        Err(Unwritten::Refused(why)) => Err(why),
+    }
+}
+
+/// Says the tree moved under the run, so nothing was written down or removed.
+fn moved(why: &str) {
+    ui::warn(&format!(
+        "what this run's builds use was not written down, and nothing was removed: a cargo \
+         asked again for what the run built refused, so the tree moved since — a file saved \
+         while the run ran, which does not build yet — and the next run that passes writes it \
+         down: {why}"
+    ));
 }
 
 /// `cargo xtask build --sweep`: the sweep `check` makes after a pass, alone,
@@ -2813,6 +2883,124 @@ mod tests {
                     .all(|unit| !unit.starts_with(target.join("debug/build/xtask"))),
             "the build's record names {units:?}, which is not the site's build alone"
         );
+    }
+
+    /// The workspace [`a_workspace`] makes, at `0.1.0`, with a member named
+    /// as this tool is, which the gate's record asks again as the running
+    /// tool's own build.
+    fn with_this_tool(root: &Path) {
+        a_workspace(root, "0.1.0");
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("written");
+        write(
+            root,
+            &[
+                (
+                    "Cargo.toml",
+                    &manifest.replace("\"w\"]", "\"w\", \"xtask\"]"),
+                ),
+                (
+                    "xtask/Cargo.toml",
+                    "[package]\nname = \"xtask\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+                ),
+                ("xtask/src/main.rs", "//! This tool.\n\nfn main() {}\n"),
+            ],
+        );
+    }
+
+    /// A tree that moved under a run that passed — a file saved while it ran,
+    /// which does not build yet — fails neither the gate nor a build of the
+    /// site: a cargo the census asks again refuses, so nothing is written
+    /// down and nothing removed, not even an earlier generation, and the verb
+    /// says so and passes. Each verb is run in a process of its own, which
+    /// asks for its own cargos alone and then saves the file: a test's
+    /// source, which the census's build refuses, after the gate; a manifest,
+    /// which `cargo metadata` refuses, after a build of the site.
+    #[test]
+    fn a_tree_that_moved_under_a_passing_run_fails_nothing_and_removes_nothing() {
+        const CHECKED: &str = "NOCTUA_COLORS_SWEEP_MOVED_UNDER_A_CHECK";
+        const BUILT: &str = "NOCTUA_COLORS_SWEEP_MOVED_UNDER_A_BUILD";
+        let verbs: [(&str, &str, &[&str], &str); 2] = [
+            (
+                CHECKED,
+                "check",
+                &["test", "--workspace", "--quiet"],
+                "b/tests/it.rs",
+            ),
+            (
+                BUILT,
+                "build",
+                &["build", "--quiet", "--package", "w"],
+                "w/Cargo.toml",
+            ),
+        ];
+        for (child, _, args, saved) in verbs {
+            if let Some(root) = std::env::var_os(child) {
+                let root = PathBuf::from(root);
+                let passed = crate::check::cargo_command(&root, args, None)
+                    .status()
+                    .is_ok_and(|status| status.success());
+                assert!(passed, "`cargo {}` failed", args.join(" "));
+                write(
+                    &root,
+                    &[(saved, "//! Saved mid-edit.\n\nfn half_written( {\n")],
+                );
+                let after = if child == CHECKED {
+                    super::after_a_passing_check(&root)
+                } else {
+                    super::after_a_build(&root)
+                };
+                after.unwrap_or_else(|why| panic!("{why}"));
+                return;
+            }
+        }
+        let scratch = Scratch::new("moved");
+        let root = &scratch.root;
+        let target = root.join("target");
+        // An earlier generation, which a sweep after either verb removes.
+        a_workspace(root, "0.0.1");
+        ran(&verbs.map(|(_, _, args, _)| asked(root, args, &target, &target)));
+        let earlier = units_under(&target);
+        assert!(
+            earlier.len() > 10,
+            "{} unit(s) were built, which is not an earlier generation",
+            earlier.len()
+        );
+        let this = format!(
+            "{}::a_tree_that_moved_under_a_passing_run_fails_nothing_and_removes_nothing",
+            module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, path)| path)
+        );
+        for (child, verb, _, saved) in verbs {
+            with_this_tool(root);
+            let run =
+                std::process::Command::new(std::env::current_exe().expect("this test's binary"))
+                    .args([this.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                    .env(child, root)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("CARGO_BUILD_BUILD_DIR", &target)
+                    .output()
+                    .expect("this test's binary runs");
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.status.success(),
+                "`{verb}` passed and failed on `{saved}`, saved while it ran: {said}{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert!(
+                said.contains("nothing was removed"),
+                "`{verb}` did not say it wrote nothing down: {said}"
+            );
+            assert!(
+                !record_of(&target, root, verb).exists(),
+                "`{verb}` wrote down the builds of a tree that does not build"
+            );
+            let lost: Vec<&PathBuf> = earlier.iter().filter(|unit| !unit.is_dir()).collect();
+            assert!(
+                lost.is_empty(),
+                "`{verb}` removed units though it wrote nothing down: {lost:?}"
+            );
+        }
     }
 
     /// The sweep alone — `cargo xtask build --sweep` — keeps the running
