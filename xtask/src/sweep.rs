@@ -1269,7 +1269,7 @@ fn alone(
     tool: &Asked,
     began: SystemTime,
 ) -> Result<Swept, String> {
-    let Some(written) = last_written(home, workspace) else {
+    if last_written(home, workspace).is_none() {
         return Err(format!(
             "no gate of `{}` has written down what its builds use under `{}`, so the sweep alone \
              has no line to leave a run beside it what that run built, and nothing is removed: \
@@ -1277,8 +1277,8 @@ fn alone(
             workspace.display(),
             home.join(RECORDS).display()
         ));
-    };
-    let since = written.min(began);
+    }
+    let since = since(home, workspace, began);
     let mut kept = kept(home, workspace, rustc)?;
     let its = census(std::slice::from_ref(tool))?;
     if its
@@ -2578,10 +2578,13 @@ fn held() {{
         );
     }
 
-    /// The sweep alone leaves a unit started since the gate last wrote its
-    /// builds down and removes one started before it, though no record names
-    /// either: a test run beside it may be about to run the one, and the
-    /// other is a build no cargo has asked for since.
+    /// The sweep alone leaves a unit started since its line and removes one
+    /// started before it, though no record names either: a test run beside
+    /// it may be about to run the one, and the other is a build no cargo has
+    /// asked for since. The line is when the gate last wrote its builds down,
+    /// or when the sweep began where that is earlier: a gate of the same
+    /// workspace beside the sweep writes its record after the sweep began,
+    /// and a unit a third cargo started between the two may be about to run.
     #[test]
     fn the_sweep_alone_leaves_what_was_started_since_the_line() {
         let scratch = Scratch::new("alone-line");
@@ -2590,22 +2593,6 @@ fn held() {{
         let profile = target.join("debug");
         write(&profile, &[(".cargo-build-lock", "")]);
         let ago = |minutes: u64| SystemTime::now() - Duration::from_secs(minutes * 60);
-        let before = a_unit(&profile, "a", "0123456789abcdef", 1);
-        started_at(&before, ago(120));
-        let since_then = a_unit(&profile, "a", "fedcba9876543210", 1);
-        started_at(&since_then, ago(30));
-        write_record(
-            &target,
-            root,
-            "check",
-            &a_record_of(root, "this compiler", &[]),
-        )
-        .expect("a writable scratch");
-        std::fs::File::options()
-            .write(true)
-            .open(record_of(&target, root, "check"))
-            .and_then(|record| record.set_modified(ago(60)))
-            .expect("a writable scratch");
         // A tool asked as `metadata`, which builds nothing: the census asks
         // no cargo again.
         let nothing = Asked {
@@ -2613,24 +2600,50 @@ fn held() {{
             args: vec!["metadata".to_owned()],
             target: None,
         };
-        let swept = alone(
-            &target,
-            root,
-            "this compiler",
-            &BTreeSet::new(),
-            &nothing,
-            SystemTime::now(),
-        )
-        .expect("the sweep runs");
-        assert!(
-            since_then.is_dir(),
-            "the sweep alone removed a unit started since the gate last wrote its builds down"
-        );
-        assert!(
-            !before.exists(),
-            "the sweep alone kept a unit started before the line that no record names"
-        );
-        assert_eq!((swept.other_builds, swept.left), (1, 1));
+        for (case, written, began) in [
+            ("the gate's record, written before the sweep began", 60, 0),
+            (
+                "when the sweep began, before a gate beside it wrote",
+                10,
+                45,
+            ),
+        ] {
+            let before = a_unit(&profile, "a", "0123456789abcdef", 1);
+            started_at(&before, ago(120));
+            let since_then = a_unit(&profile, "a", "fedcba9876543210", 1);
+            started_at(&since_then, ago(30));
+            write_record(
+                &target,
+                root,
+                "check",
+                &a_record_of(root, "this compiler", &[]),
+            )
+            .expect("a writable scratch");
+            std::fs::File::options()
+                .write(true)
+                .open(record_of(&target, root, "check"))
+                .and_then(|record| record.set_modified(ago(written)))
+                .expect("a writable scratch");
+            let swept = alone(
+                &target,
+                root,
+                "this compiler",
+                &BTreeSet::new(),
+                &nothing,
+                ago(began),
+            )
+            .expect("the sweep runs");
+            assert!(
+                since_then.is_dir(),
+                "with the line at {case}, the sweep alone removed a unit started since it"
+            );
+            assert!(
+                !before.exists(),
+                "with the line at {case}, the sweep alone kept a unit started before it that no \
+                 record names"
+            );
+            assert_eq!((swept.other_builds, swept.left), (1, 1), "{case}");
+        }
     }
 
     /// Says `unit` was started at `at`, as cargo says it: the time of its
