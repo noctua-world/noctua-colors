@@ -3050,6 +3050,96 @@ fn held() {{
         }
     }
 
+    /// Where `build.build-dir` puts the build directory apart from the
+    /// target directory, every verb keeps its records in the build directory:
+    /// a `build`'s, which the gate's sweep then reads and keeps the release
+    /// build it names; the gate's; and the sweep alone, which finds the
+    /// gate's there and goes on. Kept in the target directory, the gate's
+    /// sweep would not see the build's record, and the sweep alone would
+    /// refuse after every gate. Each verb is run in a process of its own, as
+    /// `cargo xtask` runs it, given the two directories apart.
+    #[test]
+    fn every_verb_keeps_its_records_in_a_build_directory_apart() {
+        const APART: &str = "NOCTUA_COLORS_SWEEP_APART_IN";
+        const VERB: &str = "NOCTUA_COLORS_SWEEP_APART_VERB";
+        let verbs: [(&str, &[&str]); 3] = [
+            (
+                "build",
+                &["build", "--quiet", "--package", "w", "--release"],
+            ),
+            ("check", &["test", "--workspace", "--quiet"]),
+            ("sweep", &[]),
+        ];
+        if let (Some(root), Some(verb)) = (std::env::var_os(APART), std::env::var_os(VERB)) {
+            let root = PathBuf::from(root);
+            let (verb, args) = verbs
+                .iter()
+                .find(|(name, _)| verb == *name)
+                .expect("a verb this test runs");
+            let built = args.is_empty()
+                || crate::check::cargo_command(&root, args, None)
+                    .status()
+                    .is_ok_and(|status| status.success());
+            assert!(built, "`cargo {}` failed", args.join(" "));
+            let after = match *verb {
+                "build" => super::after_a_build(&root),
+                "check" => super::after_a_passing_check(&root),
+                _ => super::run(&root),
+            };
+            after.unwrap_or_else(|why| panic!("{why}"));
+            return;
+        }
+        let scratch = Scratch::new("apart-records");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let build = root.join("build");
+        let rustc = the_compiler(root).expect("rustc answers");
+        with_this_tool(root);
+        let this = format!(
+            "{}::every_verb_keeps_its_records_in_a_build_directory_apart",
+            module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, path)| path)
+        );
+        for (verb, _) in verbs {
+            let run =
+                std::process::Command::new(std::env::current_exe().expect("this test's binary"))
+                    .args([this.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                    .env(APART, root)
+                    .env(VERB, verb)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("CARGO_BUILD_BUILD_DIR", &build)
+                    .output()
+                    .expect("this test's binary runs");
+            assert!(
+                run.status.success(),
+                "`{verb}` failed with the build directory apart: {}{}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert!(
+                !target.join(super::RECORDS).exists(),
+                "`{verb}` kept a record in the target directory, apart from the build directory"
+            );
+        }
+        for verb in ["build", "check"] {
+            assert!(
+                record_of(&build, root, verb).is_file(),
+                "`{verb}` kept no record in the build directory"
+            );
+        }
+        let release: Vec<PathBuf> = kept(&build, root, &rustc)
+            .expect("the records of this compiler")
+            .units
+            .into_iter()
+            .filter(|unit| unit.starts_with(build.join("release")))
+            .collect();
+        assert!(
+            !release.is_empty() && release.iter().all(|unit| unit.is_dir()),
+            "the gate's sweep removed the release build the build's record names: {release:?}"
+        );
+    }
+
     /// The sweep alone — `cargo xtask build --sweep` — keeps the running
     /// tool's build as it is now, which no record names once its units moved
     /// away from what the gate wrote down: here the gate wrote down the tool
