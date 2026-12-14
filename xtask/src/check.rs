@@ -345,4 +345,95 @@ mod tests {
             );
         }
     }
+
+    /// The function a line of Rust begins, where it begins one.
+    fn function_begun(line: &str) -> Option<&str> {
+        let mut rest = line.trim_start();
+        for qualifier in [
+            "pub(crate) ",
+            "pub(super) ",
+            "pub ",
+            "const ",
+            "async ",
+            "unsafe ",
+        ] {
+            rest = rest.strip_prefix(qualifier).unwrap_or(rest);
+        }
+        rest.strip_prefix("fn ")?.split(['(', '<']).next()
+    }
+
+    /// Every cargo this tool starts goes through the door, which notes it for
+    /// the sweep. Outside the tests, no source of this tool names cargo's
+    /// program, or the variable cargo sets to it, but `unnoted`; and nothing
+    /// calls `unnoted` but the door and the census, which asks again what the
+    /// door noted. A step that started its cargo any other way would build
+    /// what no record names, and the sweep after every passing check would
+    /// remove it.
+    #[test]
+    fn every_cargo_this_tool_starts_goes_through_the_door() {
+        // Each spelling, and the functions it may stand in, by file.
+        let by_name: &[(&str, &str)] = &[("check.rs", "unnoted")];
+        let rules: [(&str, &[(&str, &str)]); 3] = [
+            (
+                "unnoted",
+                &[
+                    ("check.rs", "unnoted"),
+                    ("check.rs", "cargo_command"),
+                    ("sweep.rs", "census"),
+                    ("sweep.rs", "where_asked"),
+                ],
+            ),
+            ("\"cargo\"", by_name),
+            ("\"CARGO\"", by_name),
+        ];
+        let mut waiting = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        let mut read = 0_usize;
+        let mut past = Vec::new();
+        while let Some(next) = waiting.pop() {
+            if next.is_dir() {
+                waiting.extend(
+                    std::fs::read_dir(&next)
+                        .expect("the tool's sources")
+                        .map(|entry| entry.expect("listed").path()),
+                );
+                continue;
+            }
+            if next.extension().is_none_or(|kind| kind != "rs") {
+                continue;
+            }
+            let file = next
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .expect("a source's name");
+            let text = std::fs::read_to_string(&next).expect("a source");
+            let code = text
+                .split("\n#[cfg(test)]\nmod tests {")
+                .next()
+                .unwrap_or_default();
+            let mut within = "";
+            for (number, line) in code.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                if let Some(named) = function_begun(line) {
+                    within = named;
+                }
+                for (spelled, allowed) in rules {
+                    if line.contains(spelled) && !allowed.contains(&(file, within)) {
+                        past.push(format!("{file}:{}: `{spelled}` in `{within}`", number + 1));
+                    }
+                }
+            }
+            read += 1;
+        }
+        assert!(read >= 10, "{read} source(s) read, which is not this tool");
+        assert!(
+            past.is_empty(),
+            "a cargo started past the door builds what the sweep removes after every pass:\n{}",
+            past.join("\n")
+        );
+    }
 }

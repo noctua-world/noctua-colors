@@ -278,10 +278,10 @@ sweeps — an editor's `cargo check` sharing it, a hand-run `cargo build`, anoth
 a `CARGO_TARGET_DIR` and writing no record — is removed, so such a tool is given a build
 directory of its own: anywhere, inside the target directory too (rust-analyzer's
 `cargo.targetDir = true`), which the sweep never enters. Every cargo a step adds goes through the
-door, or the sweep removes its units and the next run builds them again. The generated crate and
-`examples/consumer-rust` build into `generated-crate/` and `examples/` inside the target
-directory, wherever `CARGO_TARGET_DIR` moves it, and the record names the build directories they
-used, so the sweep reaches them.
+door, or the sweep removes its units and the next run builds them again; a test fails on a cargo
+this tool starts any other way. The generated crate and `examples/consumer-rust` build into
+`generated-crate/` and `examples/` inside the target directory, wherever `CARGO_TARGET_DIR` moves
+it, and the record names the build directories they used, so the sweep reaches them.
 
 **Two versions, on two clocks.** The colour system's is the spec's `[system]` table: what a tag
 means, what both registries publish, what `TOKEN-POLICY.md` governs. The compiler's is

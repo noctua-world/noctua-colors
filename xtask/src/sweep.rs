@@ -2407,6 +2407,29 @@ mod tests {
         assert_eq!(again(&["metadata", "--format-version", "1"]), None);
     }
 
+    /// The door notes every cargo it starts, as it was asked, so the census
+    /// asks each again: a door that started a cargo without the note would
+    /// leave the gate's builds out of the record, and the sweep after every
+    /// passing check would remove them.
+    #[test]
+    fn the_door_notes_every_cargo_it_starts() {
+        let directory = Path::new("a directory only the door is asked in");
+        let target = Path::new("a target directory only the door is given");
+        let _unrun = crate::check::cargo_command(directory, &["build", "-p", "w"], Some(target));
+        let asked = Asked {
+            directory: directory.to_path_buf(),
+            args: ["build", "-p", "w"].map(str::to_owned).to_vec(),
+            target: Some(target.to_path_buf()),
+        };
+        assert!(
+            super::ASKED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&asked),
+            "the door started a cargo it did not note"
+        );
+    }
+
     /// A cargo noted twice is asked again once: `dev` builds the site at every
     /// change, and the list would otherwise grow with each.
     #[test]
