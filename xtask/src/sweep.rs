@@ -1870,6 +1870,17 @@ mod tests {
         }
     }
 
+    /// The host the compiler that says `rustc` to `rustc -vV` names, which
+    /// every toolchain can build for: a target named puts its profiles under
+    /// a directory of its name.
+    fn the_host(rustc: &str) -> String {
+        rustc
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .expect("rustc names its host")
+            .to_owned()
+    }
+
     /// The builds `check` and `build` make, in every shape the sweep reads:
     /// the lints of every target and the tests, a crate outside the workspace
     /// built and another run, each into a target directory of its own inside
@@ -1878,11 +1889,7 @@ mod tests {
     /// or all in `apart` where one is given, as `build.build-dir` has them.
     fn the_gate(root: &Path, rustc: &str, apart: Option<&Path>) -> Vec<Asked> {
         let target = root.join("target");
-        let host = rustc
-            .lines()
-            .find_map(|line| line.strip_prefix("host: "))
-            .expect("rustc names its host")
-            .to_owned();
+        let host = the_host(rustc);
         let asked = |directory: &Path, args: &[&str], target: PathBuf| {
             asked(directory, args, &target, apart.unwrap_or(&target))
         };
@@ -3501,6 +3508,105 @@ fn held() {{
             !release.is_empty() && release.iter().all(|unit| unit.is_dir()),
             "the gate's sweep removed the release build the build's record names: {release:?}"
         );
+    }
+
+    /// The gate's sweep and the sweep alone each sweep the profiles cargo
+    /// keeps under a directory named after a target, beside the build
+    /// directory's own: `--target`, `build.target` and `CARGO_BUILD_TARGET`
+    /// put a build's units there, and the playground's are under
+    /// `wasm32-unknown-unknown`. Given no target the compiler knows, either
+    /// would leave there for good every generation a version, a dependency or
+    /// the toolchain moved away from. Here the build is `b`'s for the host,
+    /// named, which the gate's process asks for through the door, and the
+    /// generation it moved away from is a copy of one of `a`'s units there,
+    /// under a name no record gives it and started an hour before the line.
+    /// Each verb is run in a process of its own, as `cargo xtask` runs it.
+    #[test]
+    fn every_verb_sweeps_the_profiles_of_a_target_named() {
+        const NAMED: &str = "NOCTUA_COLORS_SWEEP_TARGET_NAMED_IN";
+        const VERB: &str = "NOCTUA_COLORS_SWEEP_TARGET_NAMED_VERB";
+        const PLANTED: &str = "build/a/0000000000000000";
+        if let (Some(root), Some(verb)) = (std::env::var_os(NAMED), std::env::var_os(VERB)) {
+            let root = PathBuf::from(root);
+            let after = if verb == "check" {
+                let host = the_host(&the_compiler(&root).expect("rustc answers"));
+                let built = crate::check::cargo_command(
+                    &root,
+                    &["build", "--quiet", "--package", "b", "--target", &host],
+                    None,
+                )
+                .status()
+                .is_ok_and(|status| status.success());
+                assert!(built, "`cargo build --target {host}` failed");
+                super::after_a_passing_check(&root)
+            } else {
+                super::run(&root)
+            };
+            after.unwrap_or_else(|why| panic!("{why}"));
+            return;
+        }
+        let scratch = Scratch::new("target-named");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let rustc = the_compiler(root).expect("rustc answers");
+        let host = the_host(&rustc);
+        let profile = target.join(&host).join("debug");
+        let planted = profile.join(PLANTED);
+        with_this_tool(root);
+        ran(&[asked(
+            root,
+            &["build", "--quiet", "--package", "b", "--target", &host],
+            &target,
+            &target,
+        )]);
+        let this = format!(
+            "{}::every_verb_sweeps_the_profiles_of_a_target_named",
+            module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, path)| path)
+        );
+        for verb in ["check", "sweep"] {
+            let a_live_unit = std::fs::read_dir(planted.parent().expect("a unit has a package"))
+                .expect("the units of `a` built for the host, named")
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|unit| is_a_unit(unit) && *unit != planted)
+                .expect("a unit of `a` built for the host, named");
+            copied(&a_live_unit, &planted);
+            started_at(&planted, SystemTime::now() - Duration::from_secs(3600));
+            let run =
+                std::process::Command::new(std::env::current_exe().expect("this test's binary"))
+                    .args([this.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                    .env(NAMED, root)
+                    .env(VERB, verb)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("CARGO_BUILD_BUILD_DIR", &target)
+                    .output()
+                    .expect("this test's binary runs");
+            assert!(
+                run.status.success(),
+                "`{verb}` failed: {}{}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert!(
+                !planted.exists(),
+                "`{verb}` left a unit no record names under `{}`, so it never sweeps a profile \
+                 of a target named",
+                profile.display()
+            );
+            let recorded: Vec<PathBuf> = kept(&target, root, &rustc)
+                .expect("the gate's record")
+                .units
+                .into_iter()
+                .filter(|unit| unit.starts_with(&profile))
+                .collect();
+            assert!(
+                !recorded.is_empty() && recorded.iter().all(|unit| unit.is_dir()),
+                "`{verb}` removed a unit under `{}` that the gate's record names: {recorded:?}",
+                profile.display()
+            );
+        }
     }
 
     /// `build` hands wasm-bindgen the module cargo built, wherever cargo built
