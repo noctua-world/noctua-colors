@@ -41,7 +41,9 @@
 //! directory nested inside** — an editor's, where `cargo.targetDir` puts it —
 //! is neither, and is left alone. The sweep holds cargo's locks on each
 //! directory it removes from, in the order cargo takes them, so it never
-//! removes what a cargo running beside it is writing. **A unit started since
+//! removes what a cargo running beside it is writing. Where the file system
+//! keeps no locks, cargo builds without them, and the sweep goes on without
+//! them as one more cargo there would. **A unit started since
 //! this workspace's gate last wrote down what its builds use is left for the
 //! next sweep**, whatever built it, because cargo holds none of those locks
 //! while it runs what it built: a test run beside the sweep, this checkout's
@@ -965,14 +967,36 @@ fn profiles(build: &Path, targets: &BTreeSet<String>) -> Vec<PathBuf> {
     found
 }
 
+/// Whether `error`, from trying one of cargo's locks, says the file system
+/// keeps no locks at all, as cargo counts it (`error_unsupported` in cargo's
+/// `util/flock.rs`), which then builds there without the lock: `ENOSYS`,
+/// `ENOTSUP` or `EOPNOTSUPP` on Unix, which the standard library calls
+/// [`std::io::ErrorKind::Unsupported`], and `ERROR_INVALID_FUNCTION` on
+/// Windows, which it does not.
+fn keeps_no_locks(error: &std::io::Error) -> bool {
+    /// Windows' `ERROR_INVALID_FUNCTION`.
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    error.kind() == std::io::ErrorKind::Unsupported
+        || cfg!(windows) && error.raw_os_error() == Some(ERROR_INVALID_FUNCTION)
+}
+
 /// Cargo's locks on `profile`, held: taken in cargo's order, each waited for
 /// where a cargo holds it, and said.
 ///
+/// **Where the file system keeps no locks, none**, and that said once
+/// ([`keeps_no_locks`]): cargo builds there without them — measured, cargo
+/// 1.100 under `flock` answering `ENOSYS` or `EOPNOTSUPP` builds and exits 0
+/// — so a cargo beside the sweep holds nothing it could wait for, and a sweep
+/// that refused would fail every gate that passed there and leave the build
+/// directory to grow without end.
+///
 /// # Errors
 ///
-/// Returns that a lock could not be opened or taken.
+/// Returns that a lock could not be opened, or could not be taken for any
+/// other reason — `ENOLCK` among them, which cargo refuses as well.
 fn hold(profile: &Path) -> Result<Vec<std::fs::File>, String> {
     let mut held = Vec::new();
+    let mut unkept = None;
     for name in CARGO_LOCKS {
         let path = profile.join(name);
         let file = match std::fs::File::open(&path) {
@@ -982,7 +1006,10 @@ fn hold(profile: &Path) -> Result<Vec<std::fs::File>, String> {
                 return Err(format!("`{}` could not be opened: {error}", path.display()));
             }
         };
-        match file.try_lock() {
+        let tried = file.try_lock();
+        #[cfg(test)]
+        let tried = tests::as_the_file_system_answers(tried);
+        match tried {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
                 ui::detail(&format!(
@@ -993,11 +1020,22 @@ fn hold(profile: &Path) -> Result<Vec<std::fs::File>, String> {
                     format!("`{}` could not be locked: {error}", path.display())
                 })?;
             }
+            Err(std::fs::TryLockError::Error(error)) if keeps_no_locks(&error) => {
+                unkept.get_or_insert(error);
+                continue;
+            }
             Err(std::fs::TryLockError::Error(error)) => {
                 return Err(format!("`{}` could not be locked: {error}", path.display()));
             }
         }
         held.push(file);
+    }
+    if let Some(error) = unkept {
+        ui::detail(&format!(
+            "the file system of `{}` keeps no locks, answering `{error}`: cargo builds there \
+             without them, and the sweep goes on without them too",
+            profile.display()
+        ));
     }
     Ok(held)
 }
@@ -4374,6 +4412,109 @@ fn held() {{
                 "a cargo holding {holding:?} could not take `{next}` beside the sweep, which \
                  holds it while it waits for what that cargo holds: neither would go on"
             );
+        }
+    }
+
+    std::thread_local! {
+        /// The error, by its number, that the file system the test on this
+        /// thread plays answers every lock with, where it plays one: a
+        /// thread's own, so a sweep another test runs beside it takes its
+        /// locks as the real file system answers.
+        static ANSWERS: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Called by [`super::hold`] with what trying a lock gave: where the test
+    /// on this thread plays a file system, that file system's answer instead.
+    pub(super) fn as_the_file_system_answers(
+        tried: Result<(), std::fs::TryLockError>,
+    ) -> Result<(), std::fs::TryLockError> {
+        match ANSWERS.get() {
+            Some(code) => Err(std::fs::TryLockError::Error(
+                std::io::Error::from_raw_os_error(code),
+            )),
+            None => tried,
+        }
+    }
+
+    /// Errors a file system answers a lock with, in this system's numbers,
+    /// and whether cargo builds on without the lock where it answers one
+    /// (`error_unsupported` in cargo's `util/flock.rs`): it does where the
+    /// file system keeps no locks — `ENOSYS`, `ENOTSUP` and `EOPNOTSUPP`,
+    /// `ERROR_INVALID_FUNCTION` — and refuses where it could not take this
+    /// one, `ENOLCK` or `ERROR_LOCK_FAILED`. Measured, cargo 1.100 under
+    /// `flock` answering `ENOSYS` or `EOPNOTSUPP` builds and exits 0, and
+    /// under `ENOLCK` fails with `No locks available`.
+    const ANSWERED: &[(i32, &str, bool)] = &[
+        #[cfg(target_os = "linux")]
+        (38, "ENOSYS", true),
+        #[cfg(target_os = "linux")]
+        (95, "ENOTSUP, which is EOPNOTSUPP", true),
+        #[cfg(target_os = "linux")]
+        (37, "ENOLCK", false),
+        #[cfg(target_os = "macos")]
+        (78, "ENOSYS", true),
+        #[cfg(target_os = "macos")]
+        (45, "ENOTSUP", true),
+        #[cfg(target_os = "macos")]
+        (102, "EOPNOTSUPP", true),
+        #[cfg(target_os = "macos")]
+        (77, "ENOLCK", false),
+        #[cfg(windows)]
+        (1, "ERROR_INVALID_FUNCTION", true),
+        #[cfg(windows)]
+        (167, "ERROR_LOCK_FAILED", false),
+    ];
+
+    /// Where the file system keeps no locks the sweep goes on without
+    /// cargo's, as cargo builds there without them, and removes what it
+    /// removes elsewhere; where it could not take one for any other reason,
+    /// it refuses, as cargo does, and removes nothing. Found by review: every
+    /// error was refused, so where `flock` answers `ENOSYS` — a Lustre mount
+    /// with `noflock` — every gate that passed exited 1 and swept nothing,
+    /// and the build directory grew without end.
+    #[test]
+    fn the_sweep_goes_on_without_locks_where_the_file_system_keeps_none() {
+        for &(code, named, keeps_none) in ANSWERED {
+            let scratch = Scratch::new("unkept");
+            let root = &scratch.root;
+            let target = root.join("target");
+            let profile = a_profile_to_sweep(root, &target, "a compiler");
+            ANSWERS.set(Some(code));
+            let swept = sweep(
+                &target,
+                root,
+                "a compiler",
+                &BTreeSet::new(),
+                SystemTime::now(),
+            );
+            ANSWERS.set(None);
+            let old = profile.join("deps");
+            match swept {
+                Ok(swept) => {
+                    assert!(
+                        keeps_none,
+                        "the sweep went on without a lock the file system answered `{named}` \
+                         for, which cargo refuses: it may remove what a cargo is writing"
+                    );
+                    assert_eq!(swept.legacy, 1, "under `{named}`");
+                    assert!(
+                        !old.exists(),
+                        "the sweep left `deps` where the file system answers `{named}`"
+                    );
+                }
+                Err(why) => {
+                    assert!(
+                        !keeps_none,
+                        "the sweep refused where the file system answers `{named}`, which \
+                         cargo builds on without, so every gate that passes there fails: {why}"
+                    );
+                    assert!(
+                        why.contains("could not be locked") && why.contains(".cargo-build-lock"),
+                        "under `{named}` the sweep refused for another reason: {why}"
+                    );
+                    assert!(old.exists(), "the sweep removed `deps` under `{named}`");
+                }
+            }
         }
     }
 

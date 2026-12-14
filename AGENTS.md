@@ -279,7 +279,8 @@ started since this checkout's gate last wrote its record is left for the next sw
 run began, where that is earlier): cargo holds none of those locks while it runs what it built, and
 a test run beside the sweep — this checkout's, or another checkout's gate sharing the directory —
 may be about to run it; an earlier cargo's layout is left whole where it started a unit of it since,
-as it keeps every unit's files in the same few directories.
+as it keeps every unit's files in the same few directories. Where the file system keeps no locks,
+cargo builds without them, and the sweep goes on without them as one more cargo there would.
 **That is all such a run is kept**: cargo writes nothing for a unit it finds
 fresh, so a unit started before that line which the run reuses and no record names — a hand-run
 `cargo test` of a shape the gate does not ask, another checkout's gate that has not passed since it
