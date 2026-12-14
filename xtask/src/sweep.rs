@@ -2244,6 +2244,35 @@ mod tests {
         every_unit_is_fresh(&gate);
     }
 
+    /// The example `name` that `asked`, asked again, reports it wrote:
+    /// **where cargo put it**, which a target `build.target` names moves
+    /// under that target's name, and named by the target's convention,
+    /// `.exe` on Windows.
+    fn the_example(asked: &Asked, name: &str) -> PathBuf {
+        let again = replayed(&asked.args).expect("a cargo that builds");
+        let words: Vec<&str> = again.iter().map(String::as_str).collect();
+        let output = crate::check::unnoted(&asked.directory, &words, asked.target.as_deref())
+            .output()
+            .expect("cargo runs");
+        assert!(
+            output.status.success(),
+            "`cargo {}` failed",
+            words.join(" ")
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|message| {
+                message["reason"] == "compiler-artifact"
+                    && message["target"]["name"] == name
+                    && message["target"]["kind"]
+                        .as_array()
+                        .is_some_and(|kinds| kinds.iter().any(|kind| kind == "example"))
+            })
+            .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+            .unwrap_or_else(|| panic!("`cargo {}` reported no example `{name}`", words.join(" ")))
+    }
+
     /// With a build directory apart from the target directory —
     /// `build.build-dir` — the units are read, written down and swept where
     /// cargo builds them, and what it uplifts into the target directory, an
@@ -2262,12 +2291,19 @@ mod tests {
         a_workspace(root, "0.1.0");
         let began = SystemTime::now();
         ran(&gate);
-        // `.exe` on Windows, nothing elsewhere: cargo names the example it
-        // uplifts by the target's convention.
-        let example = format!("debug/examples/one{}", std::env::consts::EXE_SUFFIX);
+        let tests = gate
+            .iter()
+            .find(|one| one.args.first().is_some_and(|verb| verb == "test"))
+            .expect("the gate runs the tests");
+        let example = the_example(tests, "one");
         assert!(
-            units_under(&target).is_empty() && target.join(&example).is_file(),
-            "the builds did not keep their units apart from what they uplift"
+            units_under(&target).is_empty()
+                && std::fs::canonicalize(&example).is_ok_and(|example| {
+                    std::fs::canonicalize(&target).is_ok_and(|target| example.starts_with(target))
+                }),
+            "the builds did not keep their units apart from what they uplift: the example is at \
+             `{}`",
+            example.display()
         );
         record(&build, root, "check", &rustc, &gate).expect("the census places every unit");
         let live = kept(&build, root, &rustc)
