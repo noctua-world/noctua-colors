@@ -2578,6 +2578,77 @@ fn held() {{
         );
     }
 
+    /// The gate's sweep where no `check` record is there yet — a checkout's
+    /// first gate, or the first after `cargo clean` — draws its line at when
+    /// its run began, and leaves a unit started since: another checkout's
+    /// test run sharing the build directory built it while this gate ran, and
+    /// may be about to run it. Here that unit is a copy of one of `a`'s under
+    /// a name no record gives it, started after the gate's first cargo. The
+    /// gate is run in a process of its own, as `cargo xtask` runs it, whose
+    /// run begins with that cargo.
+    #[test]
+    fn the_first_gate_leaves_what_was_started_since_its_run_began() {
+        const FIRST: &str = "NOCTUA_COLORS_SWEEP_FIRST_GATE_IN";
+        const PLANTED: &str = "debug/build/a/0000000000000000";
+        if let Some(root) = std::env::var_os(FIRST) {
+            let root = PathBuf::from(root);
+            let built =
+                crate::check::cargo_command(&root, &["build", "--quiet", "--workspace"], None)
+                    .status()
+                    .is_ok_and(|status| status.success());
+            assert!(built, "`cargo build` failed");
+            let planted = root.join("target").join(PLANTED);
+            let units = planted.parent().expect("a unit has a package");
+            let a_live_unit = std::fs::read_dir(units)
+                .expect("the units of `a`")
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|unit| is_a_unit(unit))
+                .expect("a unit of `a`");
+            copied(&a_live_unit, &planted);
+            started_at(&planted, SystemTime::now());
+            assert!(
+                super::started(&planted).is_some_and(|started| started > super::began()),
+                "the file system keeps no time fine enough to tell a unit started since the run \
+                 began"
+            );
+            super::after_a_passing_check(&root).unwrap_or_else(|why| panic!("{why}"));
+            return;
+        }
+        let scratch = Scratch::new("first-gate");
+        let root = &scratch.root;
+        let target = root.join("target");
+        with_this_tool(root);
+        let this = format!(
+            "{}::the_first_gate_leaves_what_was_started_since_its_run_began",
+            module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, path)| path)
+        );
+        let run = std::process::Command::new(std::env::current_exe().expect("this test's binary"))
+            .args([this.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(FIRST, root)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_BUILD_DIR", &target)
+            .output()
+            .expect("this test's binary runs");
+        assert!(
+            run.status.success(),
+            "the gate failed: {}{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(
+            record_of(&target, root, "check").is_file(),
+            "the gate wrote no record, so it swept nothing"
+        );
+        assert!(
+            target.join(PLANTED).is_dir(),
+            "the gate's first sweep removed a unit started since its run began, which a cargo \
+             beside it may be about to run"
+        );
+    }
+
     /// The sweep alone leaves a unit started since its line and removes one
     /// started before it, though no record names either: a test run beside
     /// it may be about to run the one, and the other is a build no cargo has
