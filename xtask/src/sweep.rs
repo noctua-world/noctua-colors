@@ -2674,6 +2674,38 @@ mod tests {
         );
     }
 
+    /// This tool's own build is the one `cargo xtask` runs: the alias in
+    /// `.cargo/config.toml`, without the `--` that hands the rest to this
+    /// tool. Apart, every census would write down a build that is not the
+    /// running tool's, and every sweep would remove the one that is.
+    #[test]
+    fn this_tools_own_build_is_the_one_the_alias_runs() {
+        let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.cargo/config.toml");
+        let text = std::fs::read_to_string(&config).expect("the alias's configuration");
+        let alias = text
+            .lines()
+            .skip_while(|line| line.trim() != "[alias]")
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("xtask")
+                    .map(str::trim_start)
+                    .and_then(|rest| rest.strip_prefix('='))
+            })
+            .map(|value| value.trim().trim_matches('"').to_owned())
+            .expect("an `xtask` alias, written as one string");
+        let mut words: Vec<String> = alias.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(
+            words.pop().as_deref(),
+            Some("--"),
+            "the alias hands nothing on to this tool"
+        );
+        assert_eq!(
+            super::this_tool(Path::new("a root")).args,
+            words,
+            "this tool's own build is not the one `cargo xtask` runs"
+        );
+    }
+
     /// A `build`'s record asks again what the build asked for, and not this
     /// tool's own build: `dev` builds the site again at every change, from
     /// the tool it started with, and an edit to this tool's sources that does

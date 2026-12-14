@@ -266,24 +266,25 @@ nothing places is a refusal rather than a guess. Cargo's two directories are rea
 `cargo metadata` names them for each cargo: its units are in the build directory, which
 `build.build-dir` moves, and what it uplifts is in the target directory. What the gate's builds
 use is written down in the workspace's build directory, filed by verb and by workspace so two
-checkouts sharing one keep each other's units, and what a `build` of the site uses apart, so the
-playground `check` does not build survives it — without this tool's build, which `dev` would
-otherwise compile, edit by edit, inside every rebuild of the site. Then every profile of the build
-directories those builds used — a build directory's own, and a target's under it — each under
-cargo's own locks, loses every unit no record of this compiler names, every unit whose fingerprint
-names another compiler, every incremental directory of no unit kept, and the layout cargo wrote
-before units had directories of their own; and a record of a checkout no longer there keeps nothing
-and goes, while one that names no checkout — another tool's sharing the directory — keeps what it
-names. **A unit started since this checkout's gate last wrote its record is left for the next
-sweep** (or since the run began, where that is earlier): cargo holds none of those locks while it
-runs what it built, and a test run beside the sweep — this checkout's, or another checkout's gate
-sharing the directory — may be about to run it. `--colors-only` writes nothing down and sweeps
-nothing. `cargo xtask build --sweep` is the sweep alone, keeping what the last records name and what
-this tool's own build uses now, which no record names once a version, a dependency or a profile has
-moved it. A build this tool did not make in a directory it sweeps — an editor's `cargo check`
-sharing it, a hand-run `cargo build`, another project's sharing a `CARGO_TARGET_DIR` and writing no
-record — is removed by the first sweep after a gate that passed since it was built, so such a tool
-is given a build directory of its own: anywhere, inside the target directory too (rust-analyzer's
+checkouts sharing one keep each other's units, with this tool's own build as the `xtask` alias runs
+it (a test fails where the two differ), and what a `build` of the site uses apart, so the playground
+`check` does not build survives it — without this tool's build, which `dev` would otherwise compile,
+edit by edit, inside every rebuild of the site. Then every profile of the build directories those
+builds used — a build directory's own, and a target's under it — each under cargo's own locks, loses
+every unit no record of this compiler names, every unit whose fingerprint names another compiler,
+every incremental directory of no unit kept, and the layout cargo wrote before units had directories
+of their own; and a record of a checkout no longer there keeps nothing and goes, while one that
+names no checkout — another tool's sharing the directory — keeps what it names. **A unit started
+since this checkout's gate last wrote its record is left for the next sweep** (or since the run
+began, where that is earlier): cargo holds none of those locks while it runs what it built, and a
+test run beside the sweep — this checkout's, or another checkout's gate sharing the directory — may
+be about to run it. `--colors-only` writes nothing down and sweeps nothing.
+`cargo xtask build --sweep` is the sweep alone, keeping what the last records name and what this
+tool's own build uses now, which no record names once a version, a dependency or a profile has moved
+it. A build this tool did not make in a directory it sweeps — an editor's `cargo check` sharing it,
+a hand-run `cargo build`, another project's sharing a `CARGO_TARGET_DIR` and writing no record — is
+removed by the first sweep after a gate that passed since it was built, so such a tool is given a
+build directory of its own: anywhere, inside the target directory too (rust-analyzer's
 `cargo.targetDir = true`), which the sweep never enters. Every cargo a step adds goes through the
 door, or the sweep removes its units and the next run builds them again; a test fails on a cargo
 this tool starts any other way. The generated crate and `examples/consumer-rust` build into
