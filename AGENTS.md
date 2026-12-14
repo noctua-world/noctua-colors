@@ -278,7 +278,9 @@ names no checkout — another tool's sharing the directory — keeps what it nam
 since this checkout's gate last wrote its record is left for the next sweep** (or since the run
 began, where that is earlier): cargo holds none of those locks while it runs what it built, and a
 test run beside the sweep — this checkout's, or another checkout's gate sharing the directory — may
-be about to run it. **That is all such a run is kept**: cargo writes nothing for a unit it finds
+be about to run it; an earlier cargo's layout is left whole where it started a unit of it since, as
+it keeps every unit's files in the same few directories.
+**That is all such a run is kept**: cargo writes nothing for a unit it finds
 fresh, so a unit started before that line which the run reuses and no record names — a hand-run
 `cargo test` of a shape the gate does not ask, another checkout's gate that has not passed since it
 built — goes from under it, and the run fails with cargo's `could not execute process` until it is

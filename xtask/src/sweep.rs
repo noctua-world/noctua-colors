@@ -45,7 +45,9 @@
 //! this workspace's gate last wrote down what its builds use is left for the
 //! next sweep**, whatever built it, because cargo holds none of those locks
 //! while it runs what it built: a test run beside the sweep, this checkout's
-//! or another's sharing the directory, may be about to run it. **That is all
+//! or another's sharing the directory, may be about to run it. An earlier
+//! cargo's layout is left whole where it started a unit of it since, as it
+//! keeps every unit's files in the same few directories. **That is all
 //! a run beside the sweep is kept**: cargo writes nothing for a unit it finds
 //! fresh, so a unit started before that line which such a run reuses and no
 //! record names — a hand-run `cargo test` of a shape no gate asks, another
@@ -905,8 +907,10 @@ pub(crate) struct Swept {
     pub(crate) incremental: usize,
     /// Directories of cargo's earlier layout.
     pub(crate) legacy: usize,
-    /// Units no record keeps, started since the line [`since`] draws, which a
-    /// cargo beside the sweep may yet run: left for the next sweep.
+    /// Units no record keeps, started since the line [`since`] draws, and
+    /// directories of cargo's earlier layout, of which an earlier cargo
+    /// started a unit since then, which a cargo beside the sweep may yet run:
+    /// left for the next sweep.
     pub(crate) left: usize,
     /// The bytes their files held that no other link holds.
     pub(crate) bytes: u64,
@@ -1108,9 +1112,73 @@ fn remove(path: &Path, bytes: &mut u64) -> Result<(), String> {
     Ok(())
 }
 
+/// The layout an earlier cargo wrote in `profile`, before a unit had a
+/// directory of its own: `deps`, `.fingerprint`, and each build script's
+/// `<package>-<hash>` under `build`, a package's directory that holds no
+/// unit.
+fn legacy_of(profile: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = LEGACY
+        .iter()
+        .map(|name| profile.join(name))
+        .filter(|path| path.is_dir())
+        .collect();
+    found.extend(
+        std::fs::read_dir(profile.join("build"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|package| {
+                package
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .and_then(|named| named.rsplit_once('-'))
+                    .is_some_and(|(_, hash)| is_a_hash(hash))
+                    && !std::fs::read_dir(package)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .any(|child| is_a_unit(&child.path()))
+            }),
+    );
+    found
+}
+
+/// When an earlier cargo last started a unit of the layout `legacy` it
+/// wrote: the latest `invoked.timestamp` in one of its directories or in a
+/// directory of one of them, which such a cargo writes as it starts each
+/// unit — measured, cargo 1.89 writes a compiler's at
+/// `.fingerprint/<package>-<hash>/invoked.timestamp` and a build script's
+/// run's at `build/<package>-<hash>/invoked.timestamp`.
+///
+/// **The layout is left whole while one unit of it was started since the
+/// line**: an earlier cargo holds none of the locks while it runs what it
+/// built either, and keeps every unit's files in the same few directories —
+/// every test binary it may be about to run in `deps`, beside every other.
+fn legacy_started(legacy: &[PathBuf]) -> Option<SystemTime> {
+    legacy
+        .iter()
+        .flat_map(|directory| {
+            std::iter::once(directory.clone()).chain(
+                std::fs::read_dir(directory)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path()),
+            )
+        })
+        .filter_map(|directory| {
+            std::fs::metadata(directory.join("invoked.timestamp"))
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        })
+        .max()
+}
+
 /// Sweeps one profile's directory, holding cargo's locks on it, of every
 /// unit `kept` does not name under `compiler` and that was started before
-/// `since`.
+/// `since`, and of cargo's earlier layout where an earlier cargo started no
+/// unit of it since then.
 ///
 /// # Errors
 ///
@@ -1123,10 +1191,12 @@ fn sweep_one(
     swept: &mut Swept,
 ) -> Result<(), String> {
     let _held = hold(profile)?;
-    for name in LEGACY {
-        let path = profile.join(name);
-        if path.is_dir() {
-            remove(&path, &mut swept.bytes)?;
+    let legacy = legacy_of(profile);
+    if legacy_started(&legacy).is_some_and(|began| began > since) {
+        swept.left += legacy.len();
+    } else {
+        for path in &legacy {
+            remove(path, &mut swept.bytes)?;
             swept.legacy += 1;
         }
     }
@@ -1144,17 +1214,6 @@ fn sweep_one(
             .map(|entry| entry.path())
             .collect();
         if !children.iter().any(|child| is_a_unit(child)) {
-            let named = package
-                .file_name()
-                .and_then(std::ffi::OsStr::to_str)
-                .unwrap_or_default();
-            if named
-                .rsplit_once('-')
-                .is_some_and(|(_, hash)| is_a_hash(hash))
-            {
-                remove(&package, &mut swept.bytes)?;
-                swept.legacy += 1;
-            }
             continue;
         }
         for directory in children.into_iter().filter(|child| is_a_unit(child)) {
@@ -1501,8 +1560,9 @@ fn say(swept: &Swept) {
     ui::ok(&format!(
         "the build directory holds what this tool's builds use: {} unit(s) of other builds, \
          {} of another compiler, {} incremental crate directory(ies) and {} of cargo's \
-         earlier layout removed, {} freed; {} unit(s) built since the gate last wrote its \
-         builds down, which a cargo beside this one may yet run, left for the next sweep",
+         earlier layout removed, {} freed; {} unit(s) and directory(ies) of cargo's earlier \
+         layout built since the gate last wrote its builds down, which a cargo beside this one \
+         may yet run, left for the next sweep",
         swept.other_builds,
         swept.another_compiler,
         swept.incremental,
@@ -2684,6 +2744,84 @@ fn held() {{
             "the gate's first sweep removed a unit started since its run began, which a cargo \
              beside it may be about to run"
         );
+    }
+
+    /// Cargo's earlier layout is left whole while an earlier cargo started a
+    /// unit of it since the line, and goes with a sweep whose line is after
+    /// every one: a `cargo +1.89` sharing the build directory holds none of
+    /// the locks while it runs what it built either, and every test binary
+    /// it may be about to run is in `deps`. Planted as cargo 1.89 writes it:
+    /// a compiler's start in its fingerprint's directory under
+    /// `.fingerprint`, a build script's run's in its `<package>-<hash>` under
+    /// `build`.
+    #[test]
+    fn an_earlier_cargos_layout_started_since_the_line_is_left_whole() {
+        const COMPILED: &str = ".fingerprint/b-0123456789abcdef";
+        const RUN: &str = "build/b-fedcba9876543210";
+        let stamped = |profile: &Path, directory: &str, at: SystemTime| {
+            let stamp = profile.join(directory).join("invoked.timestamp");
+            std::fs::create_dir_all(stamp.parent().expect("a directory"))
+                .expect("a writable scratch");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&stamp)
+                .and_then(|stamp| stamp.set_modified(at))
+                .expect("a writable scratch");
+        };
+        let line = SystemTime::now() - Duration::from_secs(60);
+        let before = line - Duration::from_secs(3600);
+        let lately = SystemTime::now();
+        for (compiled, run, left) in [
+            (lately, before, true),
+            (before, lately, true),
+            (before, before, false),
+        ] {
+            let scratch = Scratch::new("legacy-line");
+            let root = &scratch.root;
+            let target = root.join("target");
+            let profile = a_profile_to_sweep(root, &target, "a compiler");
+            write(
+                &profile,
+                &[
+                    ("deps/it-0123456789abcdef", "a test binary yet to run"),
+                    (&format!("{COMPILED}/test-integration-test-it"), "0123"),
+                    (&format!("{RUN}/output"), "a build script's run"),
+                ],
+            );
+            stamped(&profile, COMPILED, compiled);
+            stamped(&profile, RUN, run);
+            let layout = [
+                profile.join("deps"),
+                profile.join(".fingerprint"),
+                profile.join(RUN),
+            ];
+            let swept =
+                sweep(&target, root, "a compiler", &BTreeSet::new(), line).expect("the sweep runs");
+            if left {
+                assert!(
+                    layout.iter().all(|directory| directory.is_dir()),
+                    "the sweep removed cargo's earlier layout, of which an earlier cargo started \
+                     a unit since the line and may be about to run a test binary"
+                );
+                assert_eq!(
+                    (swept.legacy, swept.left),
+                    (0, layout.len()),
+                    "the sweep did not count the earlier layout as left"
+                );
+            } else {
+                assert!(
+                    layout.iter().all(|directory| !directory.exists()),
+                    "cargo's earlier layout outlived a sweep whose line is after every unit of it"
+                );
+                assert_eq!(
+                    (swept.legacy, swept.left),
+                    (layout.len(), 0),
+                    "the sweep did not count the earlier layout as removed"
+                );
+            }
+        }
     }
 
     /// The sweep alone leaves a unit started since its line and removes one
