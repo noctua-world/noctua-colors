@@ -2121,20 +2121,30 @@ mod tests {
         planted
     }
 
-    /// An incremental crate directory of `a` whose one session began an hour
-    /// ago, when no unit of `a` was started.
-    fn of_no_unit(profile: &Path) -> PathBuf {
-        let an_hour_ago = SystemTime::now()
+    /// The incremental crate directory `named` of `profile`, whose one session
+    /// began at `began`, as the compiler names it.
+    fn a_session_of(profile: &Path, named: &str, began: SystemTime) -> PathBuf {
+        let micros = began
             .duration_since(SystemTime::UNIX_EPOCH)
             .expect("after the epoch")
-            .saturating_sub(Duration::from_secs(3600));
-        let planted = profile.join("incremental").join("a-0000000000000");
+            .as_micros();
+        let planted = profile.join("incremental").join(named);
         let session = format!(
             "s-{}-0000000-working",
-            base36(u64::try_from(an_hour_ago.as_micros()).expect("a time"))
+            base36(u64::try_from(micros).expect("a time"))
         );
         std::fs::create_dir_all(planted.join(session)).expect("a writable scratch");
         planted
+    }
+
+    /// An incremental crate directory of `a` whose one session began an hour
+    /// ago, when no unit of `a` was started.
+    fn of_no_unit(profile: &Path) -> PathBuf {
+        a_session_of(
+            profile,
+            "a-0000000000000",
+            SystemTime::now() - Duration::from_secs(3600),
+        )
     }
 
     /// What a gate's builds use stays, and everything else in every profile
@@ -2967,6 +2977,66 @@ fn held() {{
             );
             assert_eq!((swept.other_builds, swept.left), (1, 1), "{case}");
         }
+    }
+
+    /// A unit started since the line keeps its incremental crate directory,
+    /// though no record names the unit: an editor's or a hand-run cargo
+    /// sharing the build directory built it a moment before the gate, and
+    /// leaving the unit but not its session would start that crate's next
+    /// incremental build from nothing. The session of a unit of the same crate
+    /// started before the line, which no record names either, goes with it.
+    #[test]
+    fn a_unit_started_since_the_line_keeps_its_incremental_session() {
+        let scratch = Scratch::new("incremental-line");
+        let root = &scratch.root;
+        let target = root.join("target");
+        let profile = target.join("debug");
+        write(&profile, &[(".cargo-build-lock", "")]);
+        write_record(
+            &target,
+            root,
+            "check",
+            &a_record_of(root, "this compiler", &[]),
+        )
+        .expect("a writable scratch");
+        let line = SystemTime::now() - Duration::from_secs(600);
+        let planted = |hash: &str, named: &str, at: SystemTime| {
+            let unit = a_unit(&profile, "a", hash, 1);
+            write(&unit, &[(&format!("out/a-{hash}.d"), "")]);
+            started_at(&unit, at);
+            let session = a_session_of(&profile, named, at + Duration::from_secs(1));
+            (unit, session)
+        };
+        let (before, its_before) = planted(
+            "0123456789abcdef",
+            "a-0000000000001",
+            line - Duration::from_secs(3600),
+        );
+        let (since_then, its_since) = planted(
+            "fedcba9876543210",
+            "a-0000000000002",
+            line + Duration::from_secs(300),
+        );
+        let swept =
+            sweep(&target, root, "this compiler", &BTreeSet::new(), line).expect("the sweep runs");
+        assert!(
+            since_then.is_dir(),
+            "the sweep removed a unit started since the line"
+        );
+        assert!(
+            its_since.is_dir(),
+            "the sweep removed the incremental session of a unit it left because it was started \
+             since the line, so the next build of that crate starts from nothing"
+        );
+        assert!(
+            !before.exists() && !its_before.exists(),
+            "the sweep kept a unit started before the line that no record names, or its session"
+        );
+        assert_eq!(
+            (swept.other_builds, swept.incremental, swept.left),
+            (1, 1, 1),
+            "the sweep counted otherwise than one unit and one session removed and one unit left"
+        );
     }
 
     /// Says `unit` was started at `at`, as cargo says it: the time of its

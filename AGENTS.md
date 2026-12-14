@@ -272,14 +272,14 @@ it (a test fails where the two differ), and what a `build` of the site uses apar
 edit by edit, inside every rebuild of the site. Then every profile of the build directories those
 builds used — a build directory's own, and a target's under it — each under cargo's own locks, loses
 every unit no record of this compiler names, every unit whose fingerprint names another compiler,
-every incremental directory of no unit kept, and the layout cargo wrote before units had directories
-of their own; and a record of a checkout no longer there keeps nothing and goes, while one that
-names no checkout — another tool's sharing the directory — keeps what it names. **A unit started
-since this checkout's gate last wrote its record is left for the next sweep** (or since the run
-began, where that is earlier): cargo holds none of those locks while it runs what it built, and a
-test run beside the sweep — this checkout's, or another checkout's gate sharing the directory — may
-be about to run it; an earlier cargo's layout is left whole where it started a unit of it since, as
-it keeps every unit's files in the same few directories.
+every incremental directory of no unit kept or left, and the layout cargo wrote before units had
+directories of their own; and a record of a checkout no longer there keeps nothing and goes, while
+one that names no checkout — another tool's sharing the directory — keeps what it names. **A unit
+started since this checkout's gate last wrote its record is left for the next sweep** (or since the
+run began, where that is earlier): cargo holds none of those locks while it runs what it built, and
+a test run beside the sweep — this checkout's, or another checkout's gate sharing the directory —
+may be about to run it; an earlier cargo's layout is left whole where it started a unit of it since,
+as it keeps every unit's files in the same few directories.
 **That is all such a run is kept**: cargo writes nothing for a unit it finds
 fresh, so a unit started before that line which the run reuses and no record names — a hand-run
 `cargo test` of a shape the gate does not ask, another checkout's gate that has not passed since it
