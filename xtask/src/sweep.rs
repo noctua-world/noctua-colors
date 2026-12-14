@@ -23,9 +23,10 @@
 //! — a page of documentation among them, which no step of this tool builds —
 //! is a refusal, never a guess. The units are written down in this
 //! workspace's build directory with the build directories they are in, one
-//! record per verb and workspace: `check`'s, and `build`'s, whose playground
-//! `check` does not build again. A `check --colors-only` writes nothing down
-//! and sweeps nothing, because it runs a part of the gate.
+//! record per verb and workspace: `check`'s, with this tool's own build, and
+//! `build`'s, whose playground `check` does not build again, without it. A
+//! `check --colors-only` writes nothing down and sweeps nothing, because it
+//! runs a part of the gate.
 //!
 //! **Everything else in those build directories' profiles goes**, after a
 //! full `check` passes: a unit no record names — this workspace's, or another
@@ -1259,9 +1260,14 @@ fn this_tool(root: &Path) -> Asked {
     }
 }
 
+/// Every cargo this process asked for.
+fn noted() -> Vec<Asked> {
+    ASKED.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
 /// Every cargo this process asked for, and this tool's own build.
 fn so_far(root: &Path) -> Vec<Asked> {
-    let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let mut asked = noted();
     asked.push(this_tool(root));
     asked
 }
@@ -1333,12 +1339,18 @@ pub(crate) fn after_a_passing_check(root: &Path) -> Result<(), String> {
 /// `build`'s, so the sweep after a `check` keeps the playground it does not
 /// build. Nothing is removed.
 ///
+/// **What the build asked for, and not this tool's own build**, which the
+/// gate's record and the sweep alone ask again. `dev` builds the site again
+/// at every change, from the tool it started with: asked again there, this
+/// tool's build would compile every edit to its sources inside a rebuild of
+/// the site, and fail the rebuild on one that does not compile yet.
+///
 /// # Errors
 ///
 /// Returns why the census refused or the record could not be written.
 pub(crate) fn after_a_build(root: &Path) -> Result<(), String> {
     let home = of_the_workspace(root)?.build;
-    record(&home, root, "build", &the_compiler(root)?, &so_far(root))?;
+    record(&home, root, "build", &the_compiler(root)?, &noted())?;
     Ok(())
 }
 
@@ -2659,6 +2671,78 @@ mod tests {
         assert!(
             super::so_far(root).contains(&super::this_tool(root)),
             "this tool's own build is not asked again"
+        );
+    }
+
+    /// A `build`'s record asks again what the build asked for, and not this
+    /// tool's own build: `dev` builds the site again at every change, from
+    /// the tool it started with, and an edit to this tool's sources that does
+    /// not compile yet would fail every rebuild. Run in a process of its own,
+    /// which asks for no cargo but the site's.
+    #[test]
+    fn a_builds_record_does_not_ask_this_tools_build_again() {
+        const BUILT: &str = "NOCTUA_COLORS_SWEEP_A_BUILD_IN";
+        if let Some(root) = std::env::var_os(BUILT) {
+            let root = PathBuf::from(root);
+            let built =
+                crate::check::cargo_command(&root, &["build", "--quiet", "--package", "w"], None)
+                    .status()
+                    .is_ok_and(|status| status.success());
+            assert!(built, "the site's build failed");
+            super::after_a_build(&root).unwrap_or_else(|why| panic!("{why}"));
+            return;
+        }
+        let scratch = Scratch::new("a-build");
+        let root = &scratch.root;
+        let target = root.join("target");
+        a_workspace(root, "0.1.0");
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("written");
+        write(
+            root,
+            &[
+                (
+                    "Cargo.toml",
+                    &manifest.replace("\"w\"]", "\"w\", \"xtask\"]"),
+                ),
+                (
+                    "xtask/Cargo.toml",
+                    "[package]\nname = \"xtask\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+                ),
+                (
+                    "xtask/src/main.rs",
+                    "//! This tool, mid-edit.\n\nfn main( {\n",
+                ),
+            ],
+        );
+        let this = format!(
+            "{}::a_builds_record_does_not_ask_this_tools_build_again",
+            module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, path)| path)
+        );
+        let built =
+            std::process::Command::new(std::env::current_exe().expect("this test's binary"))
+                .args([this.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(BUILT, root)
+                .env("CARGO_TARGET_DIR", &target)
+                .env("CARGO_BUILD_BUILD_DIR", &target)
+                .output()
+                .expect("this test's binary runs");
+        assert!(
+            built.status.success(),
+            "the build's record asked again for a build it did not ask for: {}{}",
+            String::from_utf8_lossy(&built.stdout),
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let units = kept(&target, root, &the_compiler(root).expect("rustc answers"))
+            .expect("the build's record")
+            .units;
+        assert!(
+            !units.is_empty()
+                && units
+                    .iter()
+                    .all(|unit| !unit.starts_with(target.join("debug/build/xtask"))),
+            "the build's record names {units:?}, which is not the site's build alone"
         );
     }
 
