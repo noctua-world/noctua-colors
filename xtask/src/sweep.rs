@@ -1268,10 +1268,121 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     /// Where every scratch of these tests is, under the system's temporary
-    /// directory.
+    /// directory, followed by the user's id where the system has one.
     const SCRATCHES: &str = "noctua-colors-sweep";
 
-    /// A directory of a test's own under the system's temporary directory,
+    /// The directory every scratch of this run is in, made once.
+    fn scratches() -> &'static Path {
+        static ALL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        ALL.get_or_init(|| {
+            scratches_in(&std::env::temp_dir()).unwrap_or_else(|why| panic!("{why}"))
+        })
+    }
+
+    /// The directory of this user's own that every scratch is in, under
+    /// `temp`, made where it is not there.
+    ///
+    /// **This user's, and nobody else's.** The temporary directory is one
+    /// for every user where it is `/tmp`, as on Linux: under one name for
+    /// all, the first user to run the suite would own it and every other
+    /// user's run would fail, and one who made that name first — a link to a
+    /// directory of the user's — would decide what a run removes. So the name
+    /// carries the user's id, the directory is made for its owner alone, and
+    /// one already there is refused unless it is a directory, not a link,
+    /// that only its owner may enter, and its owner is this user.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the directory could not be made, or that the one there is
+    /// not such a one.
+    #[cfg(unix)]
+    fn scratches_in(temp: &Path) -> Result<PathBuf, String> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let user = this_user(temp)?;
+        let all = temp.join(format!("{SCRATCHES}-{user}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&all) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("`{}` could not be made: {error}", all.display())),
+        }
+        its_own(&all, user)?;
+        Ok(all)
+    }
+
+    /// The directory every scratch is in, under `temp`: Windows gives each
+    /// user a temporary directory of its own, which no other user enters.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the directory could not be made.
+    #[cfg(not(unix))]
+    fn scratches_in(temp: &Path) -> Result<PathBuf, String> {
+        let all = temp.join(SCRATCHES);
+        std::fs::create_dir_all(&all)
+            .map_err(|error| format!("`{}` could not be made: {error}", all.display()))?;
+        Ok(all)
+    }
+
+    /// The user this run is: the owner of a file it makes in `temp`, under a
+    /// name no other run makes, and removes.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the file could not be made, read or removed.
+    #[cfg(unix)]
+    fn this_user(temp: &Path) -> Result<u32, String> {
+        use std::os::unix::fs::MetadataExt as _;
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let probe = temp.join(format!(".{SCRATCHES}-{}-{now}", std::process::id()));
+        let made = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .map_err(|error| format!("`{}` could not be made: {error}", probe.display()));
+        let user = made.and_then(|file| {
+            file.metadata()
+                .map(|metadata| metadata.uid())
+                .map_err(|error| format!("`{}` could not be read: {error}", probe.display()))
+        });
+        match std::fs::remove_file(&probe) {
+            Ok(()) => user,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => user,
+            Err(error) => Err(format!(
+                "`{}` could not be removed: {error}",
+                probe.display()
+            )),
+        }
+    }
+
+    /// That `all` is a directory of `user`'s that only its owner may enter —
+    /// mode 700, as [`scratches_in`] makes it — and not a link to one.
+    ///
+    /// # Errors
+    ///
+    /// Returns that it is not, or could not be read.
+    #[cfg(unix)]
+    fn its_own(all: &Path, user: u32) -> Result<(), String> {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let metadata = std::fs::symlink_metadata(all)
+            .map_err(|error| format!("`{}` could not be read: {error}", all.display()))?;
+        if metadata.is_dir()
+            && metadata.uid() == user
+            && metadata.permissions().mode() & 0o777 == 0o700
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "`{}` is not a directory of this user's own that only its owner may enter, so \
+                 no test writes in it: remove it",
+                all.display()
+            ))
+        }
+    }
+
+    /// A directory of a test's own in the user's directory of scratches,
     /// removed when the test ends, passed or failed, and by the test's next
     /// run where this one was stopped first.
     struct Scratch {
@@ -1289,8 +1400,7 @@ mod tests {
         /// drops nothing, and a fixture's builds are hundreds of megabytes,
         /// which a name of each run's own would keep for good.
         fn new(what: &str) -> Self {
-            let all = std::env::temp_dir().join(SCRATCHES);
-            std::fs::create_dir_all(&all).expect("a writable scratch");
+            let all = scratches();
             let held = std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -2248,6 +2358,72 @@ mod tests {
             waited && intact,
             "a run made its scratch while the same test's was in use, and removed what that \
              run wrote"
+        );
+    }
+
+    /// Every scratch is in a directory named by this user's id that only its
+    /// owner, this user, may enter: under one name for every user of a
+    /// shared `/tmp`, the first to run the suite would own it and every other
+    /// user's run would fail.
+    #[cfg(unix)]
+    #[test]
+    fn every_scratch_is_in_a_directory_of_this_users_own() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let scratch = Scratch::new("own");
+        let all = scratch.root.parent().expect("a scratch is in a directory");
+        let user = this_user(&scratch.root).expect("a writable scratch");
+        let metadata = std::fs::symlink_metadata(all).expect("there");
+        assert!(
+            all.file_name() == Some(std::ffi::OsStr::new(&format!("{SCRATCHES}-{user}")))
+                && metadata.is_dir()
+                && metadata.uid() == user
+                && metadata.permissions().mode() & 0o777 == 0o700,
+            "`{}`, of mode {:o}, is not a directory of this user's own that only it may enter",
+            all.display(),
+            metadata.permissions().mode()
+        );
+    }
+
+    /// A directory of scratches already there that is not this user's own is
+    /// refused, and nothing is written in it: a link to another directory,
+    /// one others may enter, and one another user owns. One the suite makes
+    /// is its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_of_scratches_not_this_users_own_is_refused() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let scratch = Scratch::new("not-own");
+        let user = this_user(&scratch.root).expect("a writable scratch");
+        let named = format!("{SCRATCHES}-{user}");
+        let linked = scratch.root.join("linked");
+        let elsewhere = scratch.root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("a writable scratch");
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700))
+            .expect("a writable scratch");
+        std::fs::create_dir_all(&linked).expect("a writable scratch");
+        symlink(&elsewhere, linked.join(&named)).expect("a writable scratch");
+        let open = scratch.root.join("open");
+        std::fs::create_dir_all(open.join(&named)).expect("a writable scratch");
+        std::fs::set_permissions(open.join(&named), std::fs::Permissions::from_mode(0o755))
+            .expect("a writable scratch");
+        let made = scratch.root.join("made");
+        std::fs::create_dir_all(&made).expect("a writable scratch");
+        let ours = scratches_in(&made).expect("a directory the suite makes is its own");
+        assert!(
+            scratches_in(&linked).is_err()
+                && std::fs::read_dir(&elsewhere)
+                    .expect("there")
+                    .next()
+                    .is_none(),
+            "a link to another directory was taken for this user's directory of scratches"
+        );
+        assert!(
+            scratches_in(&open).is_err(),
+            "a directory others may enter was taken for this user's directory of scratches"
+        );
+        assert!(
+            its_own(&ours, user.wrapping_add(1)).is_err(),
+            "a directory another user owns was taken for this user's directory of scratches"
         );
     }
 
