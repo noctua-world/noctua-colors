@@ -1254,26 +1254,45 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
+    /// Where every scratch of these tests is, under the system's temporary
+    /// directory.
+    const SCRATCHES: &str = "noctua-colors-sweep";
+
     /// A directory of a test's own under the system's temporary directory,
-    /// removed when the test ends, passed or failed.
+    /// removed when the test ends, passed or failed, and by the test's next
+    /// run where this one was stopped first.
     struct Scratch {
         /// The directory the test writes in.
         root: PathBuf,
+        /// The lock on it, held until it is removed, so the same test run
+        /// beside this one — another checkout's suite — waits rather than
+        /// removing it from under this one.
+        _held: std::fs::File,
     }
 
     impl Scratch {
-        /// A scratch named for `what`, so one found left behind says which
-        /// test made it; the process id and a counter keep two apart.
+        /// The scratch of `what`, at the same path in every run. **One a run
+        /// left behind is removed by the next**: a run stopped by a signal
+        /// drops nothing, and a fixture's builds are hundreds of megabytes,
+        /// which a name of each run's own would keep for good.
         fn new(what: &str) -> Self {
-            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let root = std::env::temp_dir().join(format!(
-                "noctua-colors-sweep-{what}-{}-{nth}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&root);
+            let all = std::env::temp_dir().join(SCRATCHES);
+            std::fs::create_dir_all(&all).expect("a writable scratch");
+            let held = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(all.join(format!("{what}.lock")))
+                .expect("a writable scratch");
+            held.lock().expect("a lock on a test's scratch");
+            let root = all.join(what);
+            match std::fs::remove_dir_all(&root) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("`{}` could not be removed: {error}", root.display()),
+            }
             std::fs::create_dir_all(&root).expect("a writable scratch");
-            Self { root }
+            Self { root, _held: held }
         }
     }
 
@@ -2086,6 +2105,80 @@ mod tests {
         assert!(
             super::so_far(root).contains(&super::this_tool(root)),
             "this tool's own build is not asked again"
+        );
+    }
+
+    /// A scratch a run of these tests left behind, stopped by a signal that
+    /// drops nothing, is removed by the next run of the same test. The run
+    /// stopped is this test's, started again by its own binary, which makes
+    /// its scratch and ends the process there.
+    #[test]
+    fn a_scratch_a_stopped_run_left_behind_is_removed_by_the_next() {
+        const STOPPED: &str = "NOCTUA_COLORS_SWEEP_A_STOPPED_RUN";
+        const SAID: &str = "the scratch: ";
+        if std::env::var_os(STOPPED).is_some() {
+            let scratch = Scratch::new("stopped");
+            write(&scratch.root, &[("left", "by a run that was stopped")]);
+            println!("\n{SAID}{}", scratch.root.display());
+            std::process::exit(3);
+        }
+        let this = format!(
+            "{}::a_scratch_a_stopped_run_left_behind_is_removed_by_the_next",
+            module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, path)| path)
+        );
+        let stopped =
+            std::process::Command::new(std::env::current_exe().expect("this test's binary"))
+                .args([this.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(STOPPED, "1")
+                .output()
+                .expect("this test's binary runs");
+        assert_eq!(
+            stopped.status.code(),
+            Some(3),
+            "the run to be stopped did not end where it was stopped: {}",
+            String::from_utf8_lossy(&stopped.stderr)
+        );
+        let left = String::from_utf8_lossy(&stopped.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix(SAID))
+            .map(PathBuf::from)
+            .filter(|left| left.join("left").is_file())
+            .expect("the stopped run left its scratch behind");
+        let next = Scratch::new("stopped");
+        let removed = !left.join("left").exists();
+        if left != next.root {
+            let _ = std::fs::remove_dir_all(&left);
+        }
+        assert!(
+            removed,
+            "`{}`, which a stopped run left behind, outlived the next run of its test",
+            left.display()
+        );
+    }
+
+    /// The same test run beside one whose scratch is in use — another
+    /// checkout's suite — waits for it rather than removing it from under
+    /// that run, now that every run of a test has one path.
+    #[test]
+    fn a_scratch_in_use_is_waited_for() {
+        let first = Scratch::new("in-use");
+        write(&first.root, &[("kept", "while the first run writes here")]);
+        let (made, waiting) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let second = Scratch::new("in-use");
+            made.send(()).expect("the test waits for it");
+            second
+        });
+        let waited = waiting.recv_timeout(Duration::from_millis(500)).is_err();
+        let intact = first.root.join("kept").is_file();
+        drop(first);
+        drop(second.join().expect("the second run does not panic"));
+        assert!(
+            waited && intact,
+            "a run made its scratch while the same test's was in use, and removed what that \
+             run wrote"
         );
     }
 
