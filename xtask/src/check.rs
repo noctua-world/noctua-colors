@@ -63,23 +63,38 @@ pub(crate) fn run(root: &Path, spec_path: &Path, colors_only: bool) -> Result<()
         }
     }
 
+    verdict(&failures, colors_only, || {
+        crate::sweep::after_a_passing_check(root)
+    })
+}
+
+/// The verdict on a run of the gate that found `failures`, and after a whole
+/// one that passed, `sweep`: the build directory kept to what the run's
+/// builds use (`xtask/src/sweep.rs`).
+///
+/// **After the verdict**, so a run that failed removes nothing a fix would
+/// build again. **Never after a `part` of the gate** — `--colors-only` —
+/// which would write down a part of its builds and remove the rest.
+///
+/// # Errors
+///
+/// Returns what failed, or that the run passed and why the build directory
+/// was not swept.
+fn verdict(
+    failures: &[String],
+    part: bool,
+    sweep: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     ui::gap();
-    if failures.is_empty() {
-        ui::heading("check passed");
-        // **And the build directory kept to what this run's builds use**,
-        // after the verdict, so a run that failed removes nothing a fix would
-        // build again. Never after `--colors-only`, which runs a part of the
-        // gate and would write down a part of its builds
-        // (`xtask/src/sweep.rs`).
-        if !colors_only {
-            crate::sweep::after_a_passing_check(root).map_err(|why| {
-                format!("check passed, and the build directory was not swept: {why}")
-            })?;
-        }
-        Ok(())
-    } else {
-        Err(format!("check failed: {}", failures.join(", ")))
+    if !failures.is_empty() {
+        return Err(format!("check failed: {}", failures.join(", ")));
     }
+    ui::heading("check passed");
+    if !part {
+        sweep()
+            .map_err(|why| format!("check passed, and the build directory was not swept: {why}"))?;
+    }
+    Ok(())
 }
 
 /// Runs cargo in `directory`, returning its output on failure.
@@ -443,6 +458,39 @@ mod tests {
             past.is_empty(),
             "a cargo started past the door builds what the sweep removes after every pass:\n{}",
             past.join("\n")
+        );
+    }
+
+    /// Only a whole run of the gate that passed sweeps the build directory:
+    /// not a part of it — `--colors-only` — which would write down a part of
+    /// its builds and remove the rest, and not one that failed, which would
+    /// remove what a fix builds again. And a sweep that refuses fails the run
+    /// that passed.
+    #[test]
+    fn only_a_whole_gate_that_passed_sweeps() {
+        let failed = ["tests".to_owned()];
+        let cases: [(&[String], bool, bool); 4] = [
+            (&[], false, true),
+            (&[], true, false),
+            (&failed, false, false),
+            (&failed, true, false),
+        ];
+        for (failures, part, sweeps) in cases {
+            let mut swept = false;
+            let verdict = super::verdict(failures, part, || {
+                swept = true;
+                Ok(())
+            });
+            assert_eq!(
+                (swept, verdict.is_ok()),
+                (sweeps, failures.is_empty()),
+                "a run that found {failures:?}, of a part of the gate: {part}"
+            );
+        }
+        let refused = super::verdict(&[], false, || Err("a refusal".to_owned()));
+        assert!(
+            refused.is_err_and(|why| why.contains("a refusal")),
+            "a sweep that refused passed the run"
         );
     }
 
