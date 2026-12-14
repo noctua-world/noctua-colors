@@ -53,13 +53,8 @@ pub(crate) fn build(root: &Path, site_root: &Path) -> Result<bool, String> {
         return Ok(false);
     }
 
-    let artifact = compile(root, "noctua-wasm")?;
-
     let out = site_root.join(OUTPUT_DIR);
-    std::fs::create_dir_all(&out)
-        .map_err(|error| format!("could not create {}: {error}", out.display()))?;
-
-    bindgen(&artifact, &out)?;
+    bound(root, "noctua-wasm", &out, bindgen)?;
     verify_bindings(root, &out)?;
 
     let bytes = OUTPUT_FILES
@@ -70,6 +65,26 @@ pub(crate) fn build(root: &Path, site_root: &Path) -> Result<bool, String> {
     ui::ok(&format!("playground bundle, {} KB", bytes / 1024));
 
     Ok(true)
+}
+
+/// Compiles `package` for the browser and hands `bind` the module cargo
+/// reports it wrote, with `out`, made for what `bind` writes there: `build`
+/// binds `noctua-wasm`'s with wasm-bindgen.
+///
+/// # Errors
+///
+/// Returns why `package` did not compile, why `out` could not be made, or
+/// why `bind` failed.
+pub(crate) fn bound(
+    root: &Path,
+    package: &str,
+    out: &Path,
+    bind: impl FnOnce(&Path, &Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let module = compile(root, package)?;
+    std::fs::create_dir_all(out)
+        .map_err(|error| format!("could not create {}: {error}", out.display()))?;
+    bind(&module, out)
 }
 
 /// Compiles `package` for the browser, in release, and returns the module
@@ -85,7 +100,7 @@ pub(crate) fn build(root: &Path, site_root: &Path) -> Result<bool, String> {
 ///
 /// Returns that cargo could not run, that `package` did not compile, or that
 /// cargo reported no module of it.
-pub(crate) fn compile(root: &Path, package: &str) -> Result<PathBuf, String> {
+fn compile(root: &Path, package: &str) -> Result<PathBuf, String> {
     let output = crate::check::cargo_command(
         root,
         &[

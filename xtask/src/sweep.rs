@@ -3507,21 +3507,33 @@ fn held() {{
     /// it: `CARGO_TARGET_DIR` and `build.target-dir` each move the build out
     /// of `target/`, where a module an earlier build left is not this build's
     /// and would be bound in its place without a word. Here the module is
-    /// `w`'s, compiled as `noctua-wasm` is. Each move is asked in a process of
-    /// its own, as `cargo xtask` runs, its environment that move's alone.
+    /// `w`'s, compiled and handed on as `build` compiles `noctua-wasm` and
+    /// hands it wasm-bindgen. Each move is asked in a process of its own, as
+    /// `cargo xtask` runs, its environment that move's alone.
     #[test]
     fn the_playground_is_read_where_cargo_built_it() {
         const IN: &str = "NOCTUA_COLORS_PLAYGROUND_IN";
         const MOVED_TO: &str = "NOCTUA_COLORS_PLAYGROUND_MOVED_TO";
         if let (Some(root), Some(moved)) = (std::env::var_os(IN), std::env::var_os(MOVED_TO)) {
-            let module =
-                crate::wasm::compile(Path::new(&root), "w").unwrap_or_else(|why| panic!("{why}"));
+            let mut handed = None;
+            crate::wasm::bound(
+                Path::new(&root),
+                "w",
+                &Path::new(&root).join("bound"),
+                |module, _| {
+                    handed = Some(module.to_path_buf());
+                    Ok(())
+                },
+            )
+            .unwrap_or_else(|why| panic!("{why}"));
+            let module = handed.expect("a module handed on");
             let canonical = |path: &Path| {
                 std::fs::canonicalize(path)
                     .unwrap_or_else(|error| panic!("`{}` is not there: {error}", path.display()))
             };
             assert!(
-                canonical(&module).starts_with(canonical(Path::new(&moved))),
+                canonical(&module).starts_with(canonical(Path::new(&moved)))
+                    && std::fs::read(&module).is_ok_and(|bytes| bytes.starts_with(b"\0asm")),
                 "`build` hands wasm-bindgen `{}`, not the module cargo built in `{}`",
                 module.display(),
                 Path::new(&moved).display()
