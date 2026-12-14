@@ -2343,43 +2343,68 @@ mod tests {
     /// never holds one a cargo needs next while it waits for one that cargo
     /// holds. Cargo 1.100 takes `.cargo-build-lock` exclusively, then
     /// `.cargo-lock` shared, then `.cargo-artifact-lock` exclusively
-    /// (measured under strace); a sweep that took the artifact lock first
-    /// would wait for `.cargo-lock` holding what that cargo waits for, and
-    /// neither would ever go on.
+    /// (measured under strace): wherever a cargo has taken the first of them
+    /// and not yet the next, the next stays free beside a sweep that waits. A
+    /// sweep that took `.cargo-lock` ahead of the build lock would hold it
+    /// while it waits for a cargo that has the build lock alone, and one that
+    /// took the artifact lock ahead of either would hold that; neither the
+    /// sweep nor the cargo would ever go on.
     #[test]
     fn the_sweep_takes_cargos_locks_in_cargos_order() {
-        let scratch = Scratch::new("order");
-        let root = scratch.root.clone();
-        let target = root.join("target");
-        let profile = a_profile_to_sweep(&root, &target, "a compiler");
-        let open = |lock: &str| std::fs::File::open(profile.join(lock)).expect("written");
-        let building = open(".cargo-build-lock");
-        building.lock().expect("a lock nobody holds");
-        let beside = open(".cargo-lock");
-        beside.lock_shared().expect("a lock nobody holds");
-        let sweeping = {
-            let target = target.clone();
-            std::thread::spawn(move || sweep(&target, &root, "a compiler", &BTreeSet::new()))
-        };
-        std::thread::sleep(Duration::from_millis(500));
-        // The cargo goes on to the artifact lock, and finds it free only if
-        // the sweep took nothing ahead of the lock that cargo holds.
-        let artifacts = open(".cargo-artifact-lock");
-        let free = artifacts.try_lock().is_ok();
-        // Every lock let go either way, so a sweep in the wrong order is a
-        // failed assertion and not a test that never ends.
-        drop(artifacts);
-        drop(beside);
-        drop(building);
-        sweeping
-            .join()
-            .expect("the sweep does not panic")
-            .expect("the sweep runs");
-        assert!(
-            free,
-            "the sweep took `.cargo-artifact-lock` while a cargo held `.cargo-build-lock`, and \
-             waits for `.cargo-lock`, which that cargo holds while it waits for the artifact lock"
-        );
+        // Each of cargo's locks in the order it takes them, and whether it
+        // takes that one shared.
+        let cargos = [
+            (".cargo-build-lock", false),
+            (".cargo-lock", true),
+            (".cargo-artifact-lock", false),
+        ];
+        for taken in 1..cargos.len() {
+            let scratch = Scratch::new("order");
+            let root = scratch.root.clone();
+            let target = root.join("target");
+            let profile = a_profile_to_sweep(&root, &target, "a compiler");
+            let open = |lock: &str| std::fs::File::open(profile.join(lock)).expect("written");
+            let held: Vec<std::fs::File> = cargos[..taken]
+                .iter()
+                .map(|(lock, shared)| {
+                    let file = open(lock);
+                    if *shared {
+                        file.lock_shared().expect("a lock nobody holds");
+                    } else {
+                        file.lock().expect("a lock nobody holds");
+                    }
+                    file
+                })
+                .collect();
+            let sweeping = {
+                let target = target.clone();
+                std::thread::spawn(move || sweep(&target, &root, "a compiler", &BTreeSet::new()))
+            };
+            std::thread::sleep(Duration::from_millis(500));
+            // The cargo goes on to its next lock, and finds it free only if
+            // the sweep took nothing ahead of the locks that cargo holds.
+            let (next, shared) = cargos[taken];
+            let file = open(next);
+            let free = if shared {
+                file.try_lock_shared().is_ok()
+            } else {
+                file.try_lock().is_ok()
+            };
+            // Every lock let go either way, so a sweep in the wrong order is a
+            // failed assertion and not a test that never ends.
+            drop(file);
+            drop(held);
+            sweeping
+                .join()
+                .expect("the sweep does not panic")
+                .expect("the sweep runs");
+            let holding: Vec<&str> = cargos[..taken].iter().map(|(lock, _)| *lock).collect();
+            assert!(
+                free,
+                "a cargo holding {holding:?} could not take `{next}` beside the sweep, which \
+                 holds it while it waits for what that cargo holds: neither would go on"
+            );
+        }
     }
 
     /// A profile whose locks a test tries at each removal a sweep on the
