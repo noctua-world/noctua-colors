@@ -2675,6 +2675,76 @@ fn held() {{
         );
     }
 
+    /// The gate's record names this tool's own build, which `cargo xtask`
+    /// made before the gate's first cargo, so the line does not leave it:
+    /// written down without it, every gate that passed would remove the
+    /// running tool's units, and every `cargo xtask` after it would build the
+    /// tool again. The tool is built here as the alias builds it; the gate is
+    /// then run in a process of its own, as `cargo xtask` runs it, whose run
+    /// begins with its first cargo.
+    #[test]
+    fn the_gates_record_keeps_this_tools_own_build() {
+        const GATE: &str = "NOCTUA_COLORS_SWEEP_THIS_TOOL_IN";
+        if let Some(root) = std::env::var_os(GATE) {
+            let root = PathBuf::from(root);
+            let built =
+                crate::check::cargo_command(&root, &["build", "--quiet", "--package", "b"], None)
+                    .status()
+                    .is_ok_and(|status| status.success());
+            assert!(built, "`cargo build` failed");
+            super::after_a_passing_check(&root).unwrap_or_else(|why| panic!("{why}"));
+            return;
+        }
+        let scratch = Scratch::new("this-tool");
+        let root = &scratch.root;
+        let target = root.join("target");
+        with_this_tool(root);
+        let alias = super::this_tool(root);
+        let words: Vec<&str> = alias.args.iter().map(String::as_str).collect();
+        let tool = asked(root, &words, &target, &target);
+        ran(std::slice::from_ref(&tool));
+        let its = census(std::slice::from_ref(&tool))
+            .expect("the census places every unit")
+            .units;
+        assert!(!its.is_empty(), "this tool's own build has no unit");
+        let this = format!(
+            "{}::the_gates_record_keeps_this_tools_own_build",
+            module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, path)| path)
+        );
+        let run = std::process::Command::new(std::env::current_exe().expect("this test's binary"))
+            .args([this.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(GATE, root)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_BUILD_DIR", &target)
+            .output()
+            .expect("this test's binary runs");
+        assert!(
+            run.status.success(),
+            "the gate failed: {}{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let recorded = kept(&target, root, &the_compiler(root).expect("rustc answers"))
+            .expect("the gate's record")
+            .units;
+        let unnamed: Vec<&PathBuf> = its
+            .iter()
+            .filter(|unit| !recorded.contains(*unit))
+            .collect();
+        assert!(
+            unnamed.is_empty(),
+            "the gate's record does not name this tool's own build: {unnamed:?}"
+        );
+        let lost: Vec<&PathBuf> = its.iter().filter(|unit| !unit.is_dir()).collect();
+        assert!(
+            lost.is_empty(),
+            "the gate's sweep removed this tool's own build, which every `cargo xtask` after it \
+             builds again: {lost:?}"
+        );
+    }
+
     /// The gate's sweep where no `check` record is there yet — a checkout's
     /// first gate, or the first after `cargo clean` — draws its line at when
     /// its run began, and leaves a unit started since: another checkout's
