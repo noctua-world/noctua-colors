@@ -84,7 +84,10 @@ impl Scratch {
 }
 
 impl Drop for Scratch {
-    /// Removes the directory, and only then lets go of its lock.
+    /// Removes the directory, and only then lets go of its lock, a field
+    /// dropped after this returns: let go of first, the same test waiting on
+    /// it would make its scratch while the removal went on, and the removal
+    /// would take it.
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
@@ -452,6 +455,59 @@ mod tests {
             waited && intact,
             "a run made its scratch while the same test's was in use, and removed what that \
              run wrote"
+        );
+    }
+
+    /// A scratch is gone before its lock is let go of, so the same test
+    /// waiting on that lock finds nothing of it when it takes it. Let go of
+    /// first, the waiting run would make its scratch while this one's
+    /// removal went on, and that removal, which ends by removing the path
+    /// and not what this run made, would take the scratch just made.
+    ///
+    /// **The removal is made slow**, with many files in the scratch, so a run
+    /// woken by a lock let go of first wakes while it goes on. A scratch
+    /// removed first is gone whatever the timing, so this never fails on
+    /// the order the drop keeps. **Its files are named by this run alone**:
+    /// what the same test run beside this one left at that path, stopped by
+    /// a signal while it held the lock, is not this one's.
+    #[test]
+    fn a_scratch_is_gone_before_its_lock_is_let_go_of() {
+        const NAME: &str = "removed-first";
+        let first = Scratch::new(NAME);
+        let this_run = format!(
+            "{}-{}-",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        for each in 0..1_000 {
+            std::fs::write(first.path().join(format!("{this_run}{each}")), "").expect("written");
+        }
+        let path = first.path().to_path_buf();
+        let waiter = lock(scratches(), NAME).expect("the lock");
+        let (started, waiting) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            started.send(()).expect("the test waits for it");
+            waiter
+                .lock()
+                .expect("taken once the first run lets go of it");
+            std::fs::read_dir(&path).is_ok_and(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .any(|entry| entry.file_name().to_string_lossy().starts_with(&this_run))
+            })
+        });
+        waiting.recv().expect("the second run started");
+        // Time for the second run to be waiting on the lock: one that asked
+        // for it only after the drop ended would find nothing in either order.
+        std::thread::sleep(Duration::from_millis(200));
+        drop(first);
+        assert!(
+            !second.join().expect("the second run does not panic"),
+            "the first run let go of its scratch's lock before the scratch was gone, so the same \
+             test waiting on it could make its scratch while the removal went on"
         );
     }
 
