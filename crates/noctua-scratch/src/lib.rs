@@ -261,6 +261,7 @@ mod tests {
     use super::{SCRATCHES, its_own, scratches_in, this_user};
     use super::{Scratch, lock, plain, scratches, swept};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     /// The path of this crate's test `name`, as `--exact` takes it.
@@ -508,6 +509,58 @@ mod tests {
             !second.join().expect("the second run does not panic"),
             "the first run let go of its scratch's lock before the scratch was gone, so the same \
              test waiting on it could make its scratch while the removal went on"
+        );
+    }
+
+    /// A sweep removes a scratch before it lets go of its lock, as a drop
+    /// does, so the same test waiting on that lock finds nothing of it when
+    /// it takes it. Let go of first, the waiting run would make its scratch
+    /// while the sweep's removal went on, and that removal would take it.
+    ///
+    /// **The second run asks for the lock once the removal has begun**, and
+    /// not before: the sweep takes a lock without waiting, so a run holding
+    /// it first would have the scratch passed by, and a removal under way is
+    /// one whose lock the sweep has taken. **The removal is made slow**, with
+    /// many files in the scratch, so a run woken by a lock let go of first
+    /// takes it while the removal goes on. A scratch removed first is gone
+    /// whatever the timing, so this never fails on the order the sweep keeps.
+    #[test]
+    fn a_swept_scratch_is_gone_before_its_lock_is_let_go_of() {
+        const FILES: usize = 1_000;
+        let scratch = Scratch::new("swept-first");
+        let all = scratch.path();
+        let left = all.join("left");
+        std::fs::create_dir(&left).expect("a writable scratch");
+        for each in 0..FILES {
+            std::fs::write(left.join(each.to_string()), "").expect("written");
+        }
+        let waiter = lock(all, "left").expect("the lock");
+        let ended = AtomicBool::new(false);
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (removed, found) = std::thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                started.send(()).expect("the test waits for it");
+                while !ended.load(Ordering::Acquire)
+                    && std::fs::read_dir(&left).is_ok_and(|entries| entries.count() == FILES)
+                {
+                    std::thread::yield_now();
+                }
+                waiter.lock().expect("taken once the sweep lets go of it");
+                left.exists()
+            });
+            waiting.recv().expect("the second run started");
+            let removed = swept(all);
+            ended.store(true, Ordering::Release);
+            (
+                removed,
+                second.join().expect("the second run does not panic"),
+            )
+        });
+        assert_eq!(removed, 1, "the sweep passed by a scratch nobody held");
+        assert!(
+            !found,
+            "the sweep let go of a scratch's lock before the scratch was gone, so the same test \
+             waiting on it could make its scratch while the removal went on"
         );
     }
 
