@@ -260,6 +260,7 @@ mod tests {
     #[cfg(unix)]
     use super::{SCRATCHES, its_own, scratches_in, this_user};
     use super::{Scratch, lock, plain, scratches, swept};
+    use std::fs::TryLockError;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -561,6 +562,50 @@ mod tests {
             !found,
             "the sweep let go of a scratch's lock before the scratch was gone, so the same test \
              waiting on it could make its scratch while the removal went on"
+        );
+    }
+
+    /// **The locks stay**: a run waiting on a scratch's lock when the
+    /// scratch is removed, by its drop or by a sweep, holds that lock once it
+    /// takes it, and a run starting then waits for it. A lock removed with
+    /// its scratch would leave the waiting run holding a file nobody opens
+    /// again, and the run starting then would make a lock of its own, take
+    /// it at once and remove the scratch the waiting run writes in.
+    ///
+    /// A run waits on the lock it opened, so the one here opens it before
+    /// the scratch is removed and takes it after: when it asks does not
+    /// matter, only which file it has.
+    #[test]
+    fn a_lock_stays_when_its_scratch_is_removed() {
+        const NAME: &str = "lock-stays";
+        let first = Scratch::new(NAME);
+        let waiting = lock(scratches(), NAME).expect("the lock");
+        drop(first);
+        waiting
+            .lock()
+            .expect("taken once the first run lets go of it");
+        let after_drop = lock(scratches(), NAME).expect("the lock").try_lock();
+        drop(waiting);
+
+        let scratch = Scratch::new("lock-stays-swept");
+        let all = scratch.path();
+        std::fs::create_dir(all.join("left")).expect("a writable scratch");
+        let waiting = lock(all, "left").expect("the lock");
+        let removed = swept(all);
+        waiting.lock().expect("nobody else holds it");
+        let after_sweep = lock(all, "left").expect("the lock").try_lock();
+        drop(waiting);
+
+        assert!(
+            matches!(after_drop, Err(TryLockError::WouldBlock)),
+            "a run starting after a scratch was dropped took its lock while the run waiting on it \
+             held it: {after_drop:?}"
+        );
+        assert_eq!(removed, 1, "the sweep passed by a scratch nobody held");
+        assert!(
+            matches!(after_sweep, Err(TryLockError::WouldBlock)),
+            "a run starting after a sweep took a scratch's lock while the run waiting on it held \
+             it: {after_sweep:?}"
         );
     }
 
