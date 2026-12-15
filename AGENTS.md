@@ -178,6 +178,8 @@ crates/noctua-docs/    the documentation site's generator (maud), two locales. R
                        system/ only
 crates/noctua-wasm/    browser bindings over the engine, for the site's playground
 crates/noctua-colors/  the facade crate that holds the name on crates.io. No code
+crates/noctua-scratch/ the directory every test writes in, taken away however it ends.
+                       A dev-dependency only, never published
 xtask/                 the six verbs, plus the wasm bundle build and the build
                        directory's sweep
 specs/noctua.toml      the spec — the only file a developer edits
@@ -720,6 +722,15 @@ line contains, which kills that shell. And shells differ: zsh does not word-spli
 comparison against a sentinel a function returns verbatim *is* the assertion. And this is a
 virtual workspace with no root package, so a root `tests/` of test code would never run:
 integration tests live in the crate they exercise.
+
+**Every directory a test writes in is a scratch of `crates/noctua-scratch`**: one path for each
+name a test gives it, removed when its test ends — passed, failed or panicked — and what a run
+stopped by a signal left removed by the next scratch of that name and by the first scratch of every
+later process, each under the lock a running test's scratch holds, so neither removes one in use.
+Its locks stay, empty, one for each name. A directory made in the temporary directory any other
+way stays behind for every run that fails, and one named by its process's id is never found again,
+so a test in `xtask/src/check.rs` fails on a `temp_dir()` or a `CARGO_TARGET_TMPDIR` in any other
+Rust source.
 
 ## Conventions
 

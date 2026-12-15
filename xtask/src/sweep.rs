@@ -1745,167 +1745,10 @@ mod tests {
         record_of, replayed, since, sweep, swept_but, the_compiler, the_same_file, the_targets,
         write_record, written_down_and_swept,
     };
+    use noctua_scratch::Scratch;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
-
-    /// Where every scratch of these tests is, under the system's temporary
-    /// directory, followed by the user's id where the system has one.
-    const SCRATCHES: &str = "noctua-colors-sweep";
-
-    /// The directory every scratch of this run is in, made once.
-    fn scratches() -> &'static Path {
-        static ALL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        ALL.get_or_init(|| {
-            scratches_in(&std::env::temp_dir()).unwrap_or_else(|why| panic!("{why}"))
-        })
-    }
-
-    /// The directory of this user's own that every scratch is in, under
-    /// `temp`, made where it is not there.
-    ///
-    /// **This user's, and nobody else's.** The temporary directory is one
-    /// for every user where it is `/tmp`, as on Linux: under one name for
-    /// all, the first user to run the suite would own it and every other
-    /// user's run would fail, and one who made that name first — a link to a
-    /// directory of the user's — would decide what a run removes. So the name
-    /// carries the user's id, the directory is made for its owner alone, and
-    /// one already there is refused unless it is a directory, not a link,
-    /// that only its owner may enter, and its owner is this user.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the directory could not be made, or that the one there is
-    /// not such a one.
-    #[cfg(unix)]
-    fn scratches_in(temp: &Path) -> Result<PathBuf, String> {
-        use std::os::unix::fs::DirBuilderExt as _;
-        let user = this_user(temp)?;
-        let all = temp.join(format!("{SCRATCHES}-{user}"));
-        match std::fs::DirBuilder::new().mode(0o700).create(&all) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(format!("`{}` could not be made: {error}", all.display())),
-        }
-        its_own(&all, user)?;
-        Ok(all)
-    }
-
-    /// The directory every scratch is in, under `temp`: Windows gives each
-    /// user a temporary directory of its own, which no other user enters.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the directory could not be made.
-    #[cfg(not(unix))]
-    fn scratches_in(temp: &Path) -> Result<PathBuf, String> {
-        let all = temp.join(SCRATCHES);
-        std::fs::create_dir_all(&all)
-            .map_err(|error| format!("`{}` could not be made: {error}", all.display()))?;
-        Ok(all)
-    }
-
-    /// The user this run is: the owner of a file it makes in `temp`, under a
-    /// name no other run makes, and removes.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the file could not be made, read or removed.
-    #[cfg(unix)]
-    fn this_user(temp: &Path) -> Result<u32, String> {
-        use std::os::unix::fs::MetadataExt as _;
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let probe = temp.join(format!(".{SCRATCHES}-{}-{now}", std::process::id()));
-        let made = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe)
-            .map_err(|error| format!("`{}` could not be made: {error}", probe.display()));
-        let user = made.and_then(|file| {
-            file.metadata()
-                .map(|metadata| metadata.uid())
-                .map_err(|error| format!("`{}` could not be read: {error}", probe.display()))
-        });
-        match std::fs::remove_file(&probe) {
-            Ok(()) => user,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => user,
-            Err(error) => Err(format!(
-                "`{}` could not be removed: {error}",
-                probe.display()
-            )),
-        }
-    }
-
-    /// That `all` is a directory of `user`'s that only its owner may enter —
-    /// mode 700, as [`scratches_in`] makes it — and not a link to one.
-    ///
-    /// # Errors
-    ///
-    /// Returns that it is not, or could not be read.
-    #[cfg(unix)]
-    fn its_own(all: &Path, user: u32) -> Result<(), String> {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        let metadata = std::fs::symlink_metadata(all)
-            .map_err(|error| format!("`{}` could not be read: {error}", all.display()))?;
-        if metadata.is_dir()
-            && metadata.uid() == user
-            && metadata.permissions().mode() & 0o777 == 0o700
-        {
-            Ok(())
-        } else {
-            Err(format!(
-                "`{}` is not a directory of this user's own that only its owner may enter, so \
-                 no test writes in it: remove it",
-                all.display()
-            ))
-        }
-    }
-
-    /// A directory of a test's own in the user's directory of scratches,
-    /// removed when the test ends, passed or failed, and by the test's next
-    /// run where this one was stopped first.
-    struct Scratch {
-        /// The directory the test writes in.
-        root: PathBuf,
-        /// The lock on it, held until it is removed, so the same test run
-        /// beside this one — another checkout's suite — waits rather than
-        /// removing it from under this one.
-        _held: std::fs::File,
-    }
-
-    impl Scratch {
-        /// The scratch of `what`, at the same path in every run. **One a run
-        /// left behind is removed by the next**: a run stopped by a signal
-        /// drops nothing, and a fixture's builds are hundreds of megabytes,
-        /// which a name of each run's own would keep for good.
-        fn new(what: &str) -> Self {
-            let all = scratches();
-            let held = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(all.join(format!("{what}.lock")))
-                .expect("a writable scratch");
-            held.lock().expect("a lock on a test's scratch");
-            let root = all.join(what);
-            match std::fs::remove_dir_all(&root) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => panic!("`{}` could not be removed: {error}", root.display()),
-            }
-            std::fs::create_dir_all(&root).expect("a writable scratch");
-            Self { root, _held: held }
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
 
     /// Writes `files` under `root`.
     fn write(root: &Path, files: &[(&str, &str)]) {
@@ -2103,7 +1946,12 @@ mod tests {
     /// Every target the compiler knows, asked once.
     fn known_targets() -> &'static BTreeSet<String> {
         static KNOWN: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
-        KNOWN.get_or_init(|| the_targets(&std::env::temp_dir()).expect("rustc answers"))
+        KNOWN.get_or_init(|| {
+            // Asked outside every checkout, as the tests' compiler answers
+            // there: in a scratch, under the system's temporary directory.
+            let outside = Scratch::new("sweep-targets");
+            the_targets(outside.path()).expect("rustc answers")
+        })
     }
 
     /// Every profile of the build directory `build`, and of the build
@@ -2302,8 +2150,8 @@ mod tests {
     /// cargo's earlier layout. And the same builds asked again build nothing.
     #[test]
     fn what_the_builds_use_is_kept_and_everything_else_goes() {
-        let scratch = Scratch::new("kept");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-kept");
+        let root = scratch.path();
         let target = root.join("target");
         let rustc = the_compiler(root).expect("rustc answers");
         a_workspace(root, "0.0.1");
@@ -2418,8 +2266,8 @@ mod tests {
     /// before the change was built before.
     #[test]
     fn two_gates_with_a_change_between_them_leave_one_generation() {
-        let scratch = Scratch::new("generation");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-generation");
+        let root = scratch.path();
         let target = root.join("target");
         let rustc = the_compiler(root).expect("rustc answers");
         let targets = the_targets(root).expect("rustc answers");
@@ -2505,8 +2353,8 @@ mod tests {
     /// example's binary too, is placed by the unit it is of.
     #[test]
     fn a_build_directory_apart_from_the_target_directory_is_kept_and_swept() {
-        let scratch = Scratch::new("apart");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-apart");
+        let root = scratch.path();
         let target = root.join("target");
         let build = root.join("elsewhere");
         let rustc = the_compiler(root).expect("rustc answers");
@@ -2562,8 +2410,8 @@ mod tests {
     /// tool's, and the sweep leaves every unit of it.
     #[test]
     fn another_tools_build_directory_inside_this_one_is_left_alone() {
-        let scratch = Scratch::new("nested");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-nested");
+        let root = scratch.path();
         let target = root.join("target");
         let rustc = the_compiler(root).expect("rustc answers");
         a_workspace(root, "0.1.0");
@@ -2602,10 +2450,10 @@ mod tests {
     /// and every checkout made and removed beside the directory would grow it.
     #[test]
     fn two_workspaces_sharing_a_build_directory_keep_each_others_units_until_one_goes() {
-        let scratch = Scratch::new("shared");
-        let shared = scratch.root.join("shared");
-        let rustc = the_compiler(&scratch.root).expect("rustc answers");
-        let targets = the_targets(&scratch.root).expect("rustc answers");
+        let scratch = Scratch::new("sweep-shared");
+        let shared = scratch.path().join("shared");
+        let rustc = the_compiler(scratch.path()).expect("rustc answers");
+        let targets = the_targets(scratch.path()).expect("rustc answers");
         let builds = |root: &Path| {
             [asked(
                 root,
@@ -2615,8 +2463,8 @@ mod tests {
             )]
         };
         let workspaces = [
-            (scratch.root.join("one"), "0.1.0"),
-            (scratch.root.join("other"), "0.2.0"),
+            (scratch.path().join("one"), "0.1.0"),
+            (scratch.path().join("other"), "0.2.0"),
         ];
         for (root, version) in &workspaces {
             a_workspace(root, version);
@@ -2693,10 +2541,10 @@ mod tests {
     /// record, and not when the gate began.
     #[test]
     fn a_test_run_beside_the_sweep_runs_every_test_it_built() {
-        let scratch = Scratch::new("beside");
-        let shared = scratch.root.join("shared");
-        let rustc = the_compiler(&scratch.root).expect("rustc answers");
-        let targets = the_targets(&scratch.root).expect("rustc answers");
+        let scratch = Scratch::new("sweep-beside");
+        let shared = scratch.path().join("shared");
+        let rustc = the_compiler(scratch.path()).expect("rustc answers");
+        let targets = the_targets(scratch.path()).expect("rustc answers");
         let builds = |root: &Path| {
             [asked(
                 root,
@@ -2705,16 +2553,16 @@ mod tests {
                 &shared,
             )]
         };
-        let one = scratch.root.join("one");
-        let other = scratch.root.join("other");
+        let one = scratch.path().join("one");
+        let other = scratch.path().join("other");
         for (root, version) in [(&one, "0.1.0"), (&other, "0.2.0")] {
             a_workspace(root, version);
             ran(&builds(root));
             record(&shared, root, "check", &rustc, &builds(root))
                 .expect("the census places every unit");
         }
-        let running = scratch.root.join("running");
-        let go = scratch.root.join("go");
+        let running = scratch.path().join("running");
+        let go = scratch.path().join("go");
         let held = format!(
             r#"//! Run before `it`, and held until it is let go; then it reads what
 //! `b`'s build script wrote in its `OUT_DIR`, as a test reads a file built
@@ -2798,8 +2646,8 @@ fn held() {{
     /// this run began.
     #[test]
     fn the_line_is_the_gates_last_record_or_when_the_run_began() {
-        let scratch = Scratch::new("line");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-line");
+        let root = scratch.path();
         let target = root.join("target");
         let ago = |minutes: u64| SystemTime::now() - Duration::from_secs(minutes * 60);
         let began = ago(10);
@@ -2861,8 +2709,8 @@ fn held() {{
             super::after_a_passing_check(&root).unwrap_or_else(|why| panic!("{why}"));
             return;
         }
-        let scratch = Scratch::new("this-tool");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-this-tool");
+        let root = scratch.path();
         let target = root.join("target");
         with_this_tool(root);
         let alias = super::this_tool(root);
@@ -2948,8 +2796,8 @@ fn held() {{
             super::after_a_passing_check(&root).unwrap_or_else(|why| panic!("{why}"));
             return;
         }
-        let scratch = Scratch::new("first-gate");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-first-gate");
+        let root = scratch.path();
         let target = root.join("target");
         with_this_tool(root);
         let this = format!(
@@ -3014,8 +2862,8 @@ fn held() {{
             (before, lately, true),
             (before, before, false),
         ] {
-            let scratch = Scratch::new("legacy-line");
-            let root = &scratch.root;
+            let scratch = Scratch::new("sweep-legacy-line");
+            let root = scratch.path();
             let target = root.join("target");
             let profile = a_profile_to_sweep(root, &target, "a compiler");
             write(
@@ -3069,8 +2917,8 @@ fn held() {{
     /// and a unit a third cargo started between the two may be about to run.
     #[test]
     fn the_sweep_alone_leaves_what_was_started_since_the_line() {
-        let scratch = Scratch::new("alone-line");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-alone-line");
+        let root = scratch.path();
         let target = root.join("target");
         let profile = target.join("debug");
         write(&profile, &[(".cargo-build-lock", "")]);
@@ -3078,7 +2926,7 @@ fn held() {{
         // A tool asked as `metadata`, which builds nothing: the census asks
         // no cargo again.
         let nothing = Asked {
-            directory: root.clone(),
+            directory: root.to_path_buf(),
             args: vec!["metadata".to_owned()],
             target: None,
         };
@@ -3136,8 +2984,8 @@ fn held() {{
     /// started before the line, which no record names either, goes with it.
     #[test]
     fn a_unit_started_since_the_line_keeps_its_incremental_session() {
-        let scratch = Scratch::new("incremental-line");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-incremental-line");
+        let root = scratch.path();
         let target = root.join("target");
         let profile = target.join("debug");
         write(&profile, &[(".cargo-build-lock", "")]);
@@ -3238,8 +3086,8 @@ fn held() {{
     /// compiler's records stay until each verb writes its own again.
     #[test]
     fn a_record_of_another_compiler_is_passed_over() {
-        let scratch = Scratch::new("compilers");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-compilers");
+        let root = scratch.path();
         let target = root.join("target");
         let mut earlier = a_record_of(
             root,
@@ -3265,8 +3113,8 @@ fn held() {{
     /// for cannot be said.
     #[test]
     fn with_no_record_of_this_workspace_and_compiler_nothing_is_removed() {
-        let scratch = Scratch::new("unrecorded");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-unrecorded");
+        let root = scratch.path();
         let target = root.join("target");
         let profile = a_profile_to_sweep(root, &target, "another compiler");
         let unit = a_unit(&profile, "a", "0123456789abcdef", 1);
@@ -3307,8 +3155,8 @@ fn held() {{
     /// otherwise keep its units for as long as the compiler stays.
     #[test]
     fn a_record_of_a_workspace_no_longer_there_keeps_nothing_and_goes() {
-        let scratch = Scratch::new("stale");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-stale");
+        let root = scratch.path();
         let target = root.join("target");
         let profile = target.join("debug");
         write(&profile, &[(".cargo-build-lock", "")]);
@@ -3352,8 +3200,8 @@ fn held() {{
     /// be gone by a key it never writes.
     #[test]
     fn a_record_that_names_no_workspace_keeps_its_units_and_stays() {
-        let scratch = Scratch::new("unnamed");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-unnamed");
+        let root = scratch.path();
         let target = root.join("target");
         let profile = target.join("debug");
         write(&profile, &[(".cargo-build-lock", "")]);
@@ -3409,8 +3257,8 @@ fn held() {{
     /// it removed, which is what it was removing it for.
     #[test]
     fn two_sweeps_that_found_one_record_stale_both_run() {
-        let scratch = Scratch::new("stale-twice");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-stale-twice");
+        let root = scratch.path();
         let target = root.join("target");
         let profile = target.join("debug");
         write(&profile, &[(".cargo-build-lock", "")]);
@@ -3466,8 +3314,8 @@ fn held() {{
     /// found it stale and removed it in between.
     #[test]
     fn a_record_gone_once_listed_keeps_nothing() {
-        let scratch = Scratch::new("vanished");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-vanished");
+        let root = scratch.path();
         let target = root.join("target");
         let gone = root.join("moved away");
         let record = a_record_of(root, "this compiler", &["debug/build/a/0123456789abcdef"]);
@@ -3560,8 +3408,8 @@ fn held() {{
             super::after_a_build(&root).unwrap_or_else(|why| panic!("{why}"));
             return;
         }
-        let scratch = Scratch::new("a-build");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-a-build");
+        let root = scratch.path();
         let target = root.join("target");
         a_workspace(root, "0.1.0");
         let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("written");
@@ -3682,8 +3530,8 @@ fn held() {{
                 return;
             }
         }
-        let scratch = Scratch::new("moved");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-moved");
+        let root = scratch.path();
         let target = root.join("target");
         // An earlier generation, which a sweep after either verb removes.
         a_workspace(root, "0.0.1");
@@ -3771,8 +3619,8 @@ fn held() {{
             after.unwrap_or_else(|why| panic!("{why}"));
             return;
         }
-        let scratch = Scratch::new("apart-records");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-apart-records");
+        let root = scratch.path();
         let target = root.join("target");
         let build = root.join("build");
         let rustc = the_compiler(root).expect("rustc answers");
@@ -3857,8 +3705,8 @@ fn held() {{
             after.unwrap_or_else(|why| panic!("{why}"));
             return;
         }
-        let scratch = Scratch::new("target-named");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-target-named");
+        let root = scratch.path();
         let target = root.join("target");
         let rustc = the_compiler(root).expect("rustc answers");
         let host = the_host(&rustc);
@@ -3958,8 +3806,8 @@ fn held() {{
             );
             return;
         }
-        let scratch = Scratch::new("playground-read");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-playground-read");
+        let root = scratch.path();
         a_workspace(root, "0.1.0");
         write(
             root,
@@ -4021,8 +3869,8 @@ fn held() {{
     /// would go.
     #[test]
     fn the_sweep_alone_keeps_this_tools_own_build_where_it_moved() {
-        let scratch = Scratch::new("alone");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-alone");
+        let root = scratch.path();
         let target = root.join("target");
         let rustc = the_compiler(root).expect("rustc answers");
         let targets = the_targets(root).expect("rustc answers");
@@ -4098,8 +3946,8 @@ fn held() {{
     /// before.
     #[test]
     fn the_sweep_alone_refuses_where_no_gate_wrote_its_builds_down() {
-        let scratch = Scratch::new("alone-no-gate");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-alone-no-gate");
+        let root = scratch.path();
         let target = root.join("target");
         let profile = target.join("debug");
         write(&profile, &[(".cargo-build-lock", "")]);
@@ -4115,7 +3963,7 @@ fn held() {{
         // A tool asked as `metadata`, which builds nothing: the census asks
         // no cargo again.
         let nothing = Asked {
-            directory: root.clone(),
+            directory: root.to_path_buf(),
             args: vec!["metadata".to_owned()],
             target: None,
         };
@@ -4144,8 +3992,8 @@ fn held() {{
     /// tool's units would go as another compiler's.
     #[test]
     fn the_sweep_alone_refuses_a_tool_of_another_compiler_than_the_records() {
-        let scratch = Scratch::new("alone-compiler");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-alone-compiler");
+        let root = scratch.path();
         let target = root.join("target");
         let rustc = the_compiler(root).expect("rustc answers");
         let tool = asked(
@@ -4180,146 +4028,6 @@ fn held() {{
         );
     }
 
-    /// A scratch a run of these tests left behind, stopped by a signal that
-    /// drops nothing, is removed by the next run of the same test. The run
-    /// stopped is this test's, started again by its own binary, which makes
-    /// its scratch and ends the process there.
-    #[test]
-    fn a_scratch_a_stopped_run_left_behind_is_removed_by_the_next() {
-        const STOPPED: &str = "NOCTUA_COLORS_SWEEP_A_STOPPED_RUN";
-        const SAID: &str = "the scratch: ";
-        if std::env::var_os(STOPPED).is_some() {
-            let scratch = Scratch::new("stopped");
-            write(&scratch.root, &[("left", "by a run that was stopped")]);
-            println!("\n{SAID}{}", scratch.root.display());
-            std::process::exit(3);
-        }
-        let this = format!(
-            "{}::a_scratch_a_stopped_run_left_behind_is_removed_by_the_next",
-            module_path!()
-                .split_once("::")
-                .map_or(module_path!(), |(_, path)| path)
-        );
-        let stopped =
-            std::process::Command::new(std::env::current_exe().expect("this test's binary"))
-                .args([this.as_str(), "--exact", "--nocapture", "--test-threads=1"])
-                .env(STOPPED, "1")
-                .output()
-                .expect("this test's binary runs");
-        assert_eq!(
-            stopped.status.code(),
-            Some(3),
-            "the run to be stopped did not end where it was stopped: {}",
-            String::from_utf8_lossy(&stopped.stderr)
-        );
-        let left = String::from_utf8_lossy(&stopped.stdout)
-            .lines()
-            .find_map(|line| line.strip_prefix(SAID))
-            .map(PathBuf::from)
-            .filter(|left| left.join("left").is_file())
-            .expect("the stopped run left its scratch behind");
-        let next = Scratch::new("stopped");
-        let removed = !left.join("left").exists();
-        if left != next.root {
-            let _ = std::fs::remove_dir_all(&left);
-        }
-        assert!(
-            removed,
-            "`{}`, which a stopped run left behind, outlived the next run of its test",
-            left.display()
-        );
-    }
-
-    /// The same test run beside one whose scratch is in use — another
-    /// checkout's suite — waits for it rather than removing it from under
-    /// that run, now that every run of a test has one path.
-    #[test]
-    fn a_scratch_in_use_is_waited_for() {
-        let first = Scratch::new("in-use");
-        write(&first.root, &[("kept", "while the first run writes here")]);
-        let (made, waiting) = std::sync::mpsc::channel();
-        let second = std::thread::spawn(move || {
-            let second = Scratch::new("in-use");
-            made.send(()).expect("the test waits for it");
-            second
-        });
-        let waited = waiting.recv_timeout(Duration::from_millis(500)).is_err();
-        let intact = first.root.join("kept").is_file();
-        drop(first);
-        drop(second.join().expect("the second run does not panic"));
-        assert!(
-            waited && intact,
-            "a run made its scratch while the same test's was in use, and removed what that \
-             run wrote"
-        );
-    }
-
-    /// Every scratch is in a directory named by this user's id that only its
-    /// owner, this user, may enter: under one name for every user of a
-    /// shared `/tmp`, the first to run the suite would own it and every other
-    /// user's run would fail.
-    #[cfg(unix)]
-    #[test]
-    fn every_scratch_is_in_a_directory_of_this_users_own() {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        let scratch = Scratch::new("own");
-        let all = scratch.root.parent().expect("a scratch is in a directory");
-        let user = this_user(&scratch.root).expect("a writable scratch");
-        let metadata = std::fs::symlink_metadata(all).expect("there");
-        assert!(
-            all.file_name() == Some(std::ffi::OsStr::new(&format!("{SCRATCHES}-{user}")))
-                && metadata.is_dir()
-                && metadata.uid() == user
-                && metadata.permissions().mode() & 0o777 == 0o700,
-            "`{}`, of mode {:o}, is not a directory of this user's own that only it may enter",
-            all.display(),
-            metadata.permissions().mode()
-        );
-    }
-
-    /// A directory of scratches already there that is not this user's own is
-    /// refused, and nothing is written in it: a link to another directory,
-    /// one others may enter, and one another user owns. One the suite makes
-    /// is its own.
-    #[cfg(unix)]
-    #[test]
-    fn a_directory_of_scratches_not_this_users_own_is_refused() {
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
-        let scratch = Scratch::new("not-own");
-        let user = this_user(&scratch.root).expect("a writable scratch");
-        let named = format!("{SCRATCHES}-{user}");
-        let linked = scratch.root.join("linked");
-        let elsewhere = scratch.root.join("elsewhere");
-        std::fs::create_dir_all(&elsewhere).expect("a writable scratch");
-        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700))
-            .expect("a writable scratch");
-        std::fs::create_dir_all(&linked).expect("a writable scratch");
-        symlink(&elsewhere, linked.join(&named)).expect("a writable scratch");
-        let open = scratch.root.join("open");
-        std::fs::create_dir_all(open.join(&named)).expect("a writable scratch");
-        std::fs::set_permissions(open.join(&named), std::fs::Permissions::from_mode(0o755))
-            .expect("a writable scratch");
-        let made = scratch.root.join("made");
-        std::fs::create_dir_all(&made).expect("a writable scratch");
-        let ours = scratches_in(&made).expect("a directory the suite makes is its own");
-        assert!(
-            scratches_in(&linked).is_err()
-                && std::fs::read_dir(&elsewhere)
-                    .expect("there")
-                    .next()
-                    .is_none(),
-            "a link to another directory was taken for this user's directory of scratches"
-        );
-        assert!(
-            scratches_in(&open).is_err(),
-            "a directory others may enter was taken for this user's directory of scratches"
-        );
-        assert!(
-            its_own(&ours, user.wrapping_add(1)).is_err(),
-            "a directory another user owns was taken for this user's directory of scratches"
-        );
-    }
-
     /// A file cargo uplifted by copying — from a build directory on another
     /// file system, where it cannot link — is the same file as what it
     /// copies; one of the same length and time and other bytes is not. **The
@@ -4328,8 +4036,8 @@ fn held() {{
     /// clock share one.
     #[test]
     fn an_uplifted_copy_is_the_same_file_as_what_it_copies() {
-        let scratch = Scratch::new("copy");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-copy");
+        let root = scratch.path();
         write(root, &[("unit/out/b", "a binary"), ("other", "a binarY")]);
         let copy = root.join("b");
         std::fs::copy(root.join("unit/out/b"), &copy).expect("a writable scratch");
@@ -4386,8 +4094,8 @@ fn held() {{
             (".cargo-lock", true),
             (".cargo-artifact-lock", false),
         ] {
-            let scratch = Scratch::new("lock");
-            let root = scratch.root.clone();
+            let scratch = Scratch::new("sweep-lock");
+            let root = scratch.path().to_path_buf();
             let target = root.join("target");
             let profile = a_profile_to_sweep(&root, &target, "a compiler");
             let held = std::fs::File::open(profile.join(lock)).expect("written");
@@ -4447,8 +4155,8 @@ fn held() {{
             (".cargo-artifact-lock", false),
         ];
         for taken in 1..cargos.len() {
-            let scratch = Scratch::new("order");
-            let root = scratch.root.clone();
+            let scratch = Scratch::new("sweep-order");
+            let root = scratch.path().to_path_buf();
             let target = root.join("target");
             let profile = a_profile_to_sweep(&root, &target, "a compiler");
             let open = |lock: &str| std::fs::File::open(profile.join(lock)).expect("written");
@@ -4627,8 +4335,8 @@ fn held() {{
     #[test]
     fn the_sweep_goes_on_without_locks_where_the_file_system_keeps_none() {
         for &(code, named, keeps_none) in ANSWERED {
-            let scratch = Scratch::new("unkept");
-            let root = &scratch.root;
+            let scratch = Scratch::new("sweep-unkept");
+            let root = scratch.path();
             let target = root.join("target");
             let profile = a_profile_to_sweep(root, &target, "a compiler");
             PLAYED.set(Some(Played {
@@ -4688,8 +4396,8 @@ fn held() {{
     fn the_sweep_tries_no_locks_where_cargo_reads_an_nfs_mount() {
         for mounted_as in ["nfs", "nfs4"] {
             for &(code, named, _) in ANSWERED {
-                let scratch = Scratch::new("nfs");
-                let root = &scratch.root;
+                let scratch = Scratch::new("sweep-nfs");
+                let root = scratch.path();
                 let target = root.join("target");
                 let profile = a_profile_to_sweep(root, &target, "a compiler");
                 PLAYED.set(Some(Played {
@@ -4743,8 +4451,8 @@ fn held() {{
     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     #[test]
     fn the_sweep_reads_an_nfs_mount_where_the_mount_table_gives_one() {
-        let scratch = Scratch::new("mounted-as");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-mounted-as");
+        let root = scratch.path();
         let profile = a_profile_to_sweep(root, &root.join("target"), "a compiler");
         for (mounted_as, nfs) in [
             (Some("nfs"), true),
@@ -4784,8 +4492,8 @@ fn held() {{
     /// `EBADF` where it keeps locks.
     #[test]
     fn the_sweep_opens_cargos_locks_for_writing_as_cargo_does() {
-        let scratch = Scratch::new("writing");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-writing");
+        let root = scratch.path();
         let target = root.join("target");
         let profile = a_profile_to_sweep(root, &target, "a compiler");
         PLAYED.set(Some(Played {
@@ -4896,8 +4604,8 @@ fn held() {{
     /// directory it leaves empty — no lock can be taken beside the sweep.
     #[test]
     fn the_sweep_holds_cargos_locks_for_as_long_as_it_removes() {
-        let scratch = Scratch::new("held");
-        let root = &scratch.root;
+        let scratch = Scratch::new("sweep-held");
+        let root = scratch.path();
         let target = root.join("target");
         let profile = a_profile_to_sweep(root, &target, "a compiler");
         let unit = a_unit(&profile, "a", "0123456789abcdef", 1);
@@ -5003,13 +4711,13 @@ fn held() {{
     /// as a build of its own, to be asked again by the next.
     #[test]
     fn a_build_that_does_not_run_again_is_refused() {
-        let scratch = Scratch::new("refused");
+        let scratch = Scratch::new("sweep-refused");
         let refused = census(&[Asked {
-            directory: scratch.root.clone(),
+            directory: scratch.path().to_path_buf(),
             args: ["build", "--package", "nothing"]
                 .map(str::to_owned)
                 .to_vec(),
-            target: Some(scratch.root.join("target")),
+            target: Some(scratch.path().join("target")),
         }]);
         assert!(
             refused.is_err(),
@@ -5020,7 +4728,7 @@ fn held() {{
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
-                .any(|one| one.directory == scratch.root),
+                .any(|one| one.directory == scratch.path()),
             "the census noted the cargo it asked again as one more build"
         );
     }
@@ -5117,8 +4825,8 @@ fn held() {{
     /// the session, within the window, is kept.
     #[test]
     fn an_incremental_directory_is_paired_with_the_unit_that_began_its_session() {
-        let scratch = Scratch::new("session");
-        let crate_directory = scratch.root.join("a-0123456789abc");
+        let scratch = Scratch::new("sweep-session");
+        let crate_directory = scratch.path().join("a-0123456789abc");
         std::fs::create_dir_all(crate_directory.join("s-hp1l4i9how-1ulb5n9-working"))
             .expect("a writable scratch");
         assert_eq!(
@@ -5168,14 +4876,14 @@ fn held() {{
             package_of("registry+https://github.com/rust-lang/crates.io-index#serde@1.0.228"),
             Some("serde")
         );
-        let scratch = Scratch::new("names");
+        let scratch = Scratch::new("sweep-names");
         for (file, named) in [
             ("a-0123456789abcdef.d", "a"),
             ("build_script_build.d", "build_script_build"),
             ("noctua_wasm.d", "noctua_wasm"),
             ("consumer-rust.d", "consumer_rust"),
         ] {
-            let unit = scratch.root.join(file);
+            let unit = scratch.path().join(file);
             write(&unit, &[(&format!("out/{file}"), "")]);
             assert_eq!(crate_of(&unit).as_deref(), Some(named), "{file}");
         }

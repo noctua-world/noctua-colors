@@ -494,6 +494,64 @@ mod tests {
         );
     }
 
+    /// Every directory a test in this repository writes in is a scratch of
+    /// `crates/noctua-scratch`: no Rust source but that crate's names the
+    /// system's temporary directory or cargo's own for tests. A directory made
+    /// there any other way stays behind for every run that fails or is
+    /// stopped, and one named by its process's id is never found again.
+    #[test]
+    fn every_directory_a_test_writes_in_is_a_scratch() {
+        let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+        let door = root.join("crates/noctua-scratch/src/lib.rs");
+        // Spelled in two halves, so this test does not name them itself.
+        let spellings = [concat!("temp", "_dir("), concat!("CARGO_TARGET", "_TMPDIR")];
+        let mut waiting = vec![root.to_path_buf()];
+        let mut read = 0_usize;
+        let mut past = Vec::new();
+        while let Some(next) = waiting.pop() {
+            let name = next
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or_default();
+            if next.is_dir() {
+                if !(name.starts_with('.') || name == "target" || name == "node_modules") {
+                    waiting.extend(
+                        std::fs::read_dir(&next)
+                            .expect("the repository")
+                            .map(|entry| entry.expect("listed").path()),
+                    );
+                }
+                continue;
+            }
+            if next.extension().is_none_or(|kind| kind != "rs") || next == door {
+                continue;
+            }
+            let text = std::fs::read_to_string(&next).expect("a source");
+            for (number, line) in text.lines().enumerate() {
+                for spelled in spellings {
+                    if line.contains(spelled) {
+                        past.push(format!(
+                            "{}:{}: `{spelled}`",
+                            next.strip_prefix(root).unwrap_or(&next).display(),
+                            number + 1
+                        ));
+                    }
+                }
+            }
+            read += 1;
+        }
+        assert!(
+            read >= 40,
+            "{read} source(s) read, which is not this repository"
+        );
+        assert!(
+            past.is_empty(),
+            "a directory made past `noctua_scratch::Scratch` outlives every run that fails or is \
+             stopped:\n{}",
+            past.join("\n")
+        );
+    }
+
     /// The command `examples/README.md` gives for the Rust consumer builds it
     /// where `check` does: in [`super::CONSUMER_BUILDS_IN`] in the target
     /// directory, wherever `CARGO_TARGET_DIR` puts that. A build anywhere else

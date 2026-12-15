@@ -37,5 +37,8 @@ notify-debouncer-full.workspace = true
 tiny_http.workspace = true
 wasm-bindgen-cli-support.workspace = true
 
+[dev-dependencies]
+noctua-scratch.workspace = true
+
 [lints]
 workspace = true

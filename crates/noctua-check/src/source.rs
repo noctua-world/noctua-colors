@@ -279,8 +279,8 @@ mod tests {
 
     #[test]
     fn the_marker_permits_a_line_and_the_failure_explains_it() {
-        let scratch = std::env::temp_dir().join("noctua-source-marker");
-        let _ = std::fs::remove_dir_all(&scratch);
+        let made = noctua_scratch::Scratch::new("check-source-marker");
+        let scratch = made.path();
         std::fs::create_dir_all(scratch.join("crates/x/src")).expect("mkdir");
         std::fs::write(
             scratch.join("crates/x/src/lib.rs"),
@@ -288,7 +288,7 @@ mod tests {
         )
         .expect("write");
 
-        let report = no_hardcoded_colors(&scratch);
+        let report = no_hardcoded_colors(scratch);
         assert_eq!(
             report.findings.len(),
             1,
@@ -300,14 +300,12 @@ mod tests {
             report.findings[0].message.contains(ALLOW_MARKER),
             "the failure must say how to permit a genuine exception"
         );
-
-        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]
     fn a_core_crate_that_grew_a_workspace_dependency_is_caught() {
-        let scratch = std::env::temp_dir().join("noctua-source-boundary");
-        let _ = std::fs::remove_dir_all(&scratch);
+        let made = noctua_scratch::Scratch::new("check-source-boundary");
+        let scratch = made.path();
         std::fs::create_dir_all(scratch.join("crates/noctua-core")).expect("mkdir");
         std::fs::write(
             scratch.join("crates/noctua-core/Cargo.toml"),
@@ -315,21 +313,19 @@ mod tests {
         )
         .expect("write");
 
-        let report = crate_boundaries(&scratch);
+        let report = crate_boundaries(scratch);
         assert_eq!(report.findings.len(), 1);
         assert!(
             report.findings[0]
                 .message
                 .contains("no workspace dependencies")
         );
-
-        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]
     fn an_emitter_doing_colour_math_is_caught() {
-        let scratch = std::env::temp_dir().join("noctua-source-math");
-        let _ = std::fs::remove_dir_all(&scratch);
+        let made = noctua_scratch::Scratch::new("check-source-math");
+        let scratch = made.path();
         std::fs::create_dir_all(scratch.join("crates/noctua-emit/src")).expect("mkdir");
         std::fs::write(
             scratch.join("crates/noctua-emit/src/bad.rs"),
@@ -337,15 +333,13 @@ mod tests {
         )
         .expect("write");
 
-        let report = crate_boundaries(&scratch);
+        let report = crate_boundaries(scratch);
         assert_eq!(
             report.findings.len(),
             1,
             "tests may build fixtures; production may not"
         );
         assert!(report.findings[0].message.contains("max_chroma("));
-
-        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]

@@ -26,6 +26,8 @@ serde_json.workspace = true
 # Only to verify that the manifest this crate generates is valid TOML.
 toml.workspace = true
 serde_json.workspace = true
+# Every directory a test writes in.
+noctua-scratch.workspace = true
 
 [lints]
 workspace = true

@@ -19,6 +19,8 @@ noctua-engine = { path = "crates/noctua-engine", version = "0.1.0" }
 noctua-emit = { path = "crates/noctua-emit", version = "0.1.0" }
 noctua-check = { path = "crates/noctua-check", version = "0.1.0" }
 noctua-docs = { path = "crates/noctua-docs", version = "0.1.0" }
+# Test support, never published: every directory a test writes in.
+noctua-scratch = { path = "crates/noctua-scratch" }
 
 # --- Third party ---
 # Pinned as minor-compatible; `cargo xtask check` fails on a dirty lockfile, so

@@ -1,0 +1,17 @@
+[package]
+name = "noctua-scratch"
+description = "A directory of a test's own under the system's temporary one, taken away however the test ends."
+version.workspace = true
+edition.workspace = true
+# Its own floor, not the workspace's: it holds its run's lock with
+# `File::lock`, stable since 1.89. Only tests reach it, as a dev-dependency, so
+# the floor of every crate the compiler is built from stays the workspace's.
+rust-version = "1.89"
+license.workspace = true
+publish = false
+
+# Test support, and nothing else: every crate whose tests write files takes it
+# as a dev-dependency, so nothing the compiler builds or ships compiles it.
+
+[lints]
+workspace = true

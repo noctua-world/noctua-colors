@@ -279,6 +279,7 @@ fn relative_imports_resolve(root: &Path) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noctua_scratch::Scratch;
 
     fn repository_root() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -313,7 +314,8 @@ mod tests {
     /// fire on a machine with no Node, and it has to fire for the right reason.
     #[test]
     fn a_missing_export_target_is_caught() {
-        let dir = tempdir("missing-export");
+        let scratch = Scratch::new("packaging-missing-export");
+        let dir = scratch.path();
         std::fs::write(
             dir.join("package.json"),
             r#"{"version":"0.0.0","sideEffects":["**/*.css"],
@@ -321,7 +323,7 @@ mod tests {
         )
         .expect("write");
 
-        let failures = check(&dir, "0.0.0").expect("readable");
+        let failures = check(dir, "0.0.0").expect("readable");
         assert!(
             failures.iter().any(|f| f.contains("nope.css")),
             "{failures:#?}"
@@ -333,14 +335,15 @@ mod tests {
     /// somebody else's project.
     #[test]
     fn side_effects_false_is_rejected() {
-        let dir = tempdir("side-effects");
+        let scratch = Scratch::new("packaging-side-effects");
+        let dir = scratch.path();
         std::fs::write(
             dir.join("package.json"),
             r#"{"version":"0.0.0","sideEffects":false,"exports":{},"files":[]}"#,
         )
         .expect("write");
 
-        let failures = check(&dir, "0.0.0").expect("readable");
+        let failures = check(dir, "0.0.0").expect("readable");
         assert!(
             failures.iter().any(|f| f.contains("tree-shake")
                 || f.contains("silently")
@@ -351,14 +354,15 @@ mod tests {
 
     #[test]
     fn a_version_that_drifted_from_the_workspace_is_caught() {
-        let dir = tempdir("version-drift");
+        let scratch = Scratch::new("packaging-version-drift");
+        let dir = scratch.path();
         std::fs::write(
             dir.join("package.json"),
             r#"{"version":"9.9.9","sideEffects":["**/*.css"],"exports":{},"files":[]}"#,
         )
         .expect("write");
 
-        let failures = check(&dir, "0.1.0").expect("readable");
+        let failures = check(dir, "0.1.0").expect("readable");
         assert!(
             failures.iter().any(|f| f.contains("9.9.9")),
             "{failures:#?}"
@@ -445,8 +449,9 @@ mod tests {
 
     #[test]
     fn a_repository_without_a_package_json_is_not_a_failure() {
-        let dir = tempdir("no-package-json");
-        assert_eq!(check(&dir, "0.1.0").expect("readable"), [] as [String; 0]);
+        let scratch = Scratch::new("packaging-no-package-json");
+        let dir = scratch.path();
+        assert_eq!(check(dir, "0.1.0").expect("readable"), [] as [String; 0]);
     }
 
     /// The trap this whole module exists for, and the only one that is
@@ -456,7 +461,8 @@ mod tests {
     /// Tailwind consumers break while every other check stays green.
     #[test]
     fn a_relative_import_that_does_not_resolve_is_caught() {
-        let dir = tempdir("relative-import");
+        let scratch = Scratch::new("packaging-relative-import");
+        let dir = scratch.path();
         std::fs::create_dir_all(dir.join("system/tailwind")).expect("mkdir");
         std::fs::create_dir_all(dir.join("system/css")).expect("mkdir");
         std::fs::write(dir.join("system/css/index.css"), "/* the sibling */\n").expect("write");
@@ -473,21 +479,12 @@ mod tests {
         )
         .expect("write");
 
-        let failures = check(&dir, "0.0.0").expect("readable");
+        let failures = check(dir, "0.0.0").expect("readable");
         assert!(
             failures
                 .iter()
                 .any(|f| f.contains("does not resolve") && f.contains("tarball")),
             "{failures:#?}"
         );
-    }
-
-    /// Scoped to this test module rather than a dependency: three lines against
-    /// a crate, for a directory that is deleted by the OS anyway.
-    fn tempdir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("noctua-colors-packaging-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        dir
     }
 }

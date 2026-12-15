@@ -213,6 +213,7 @@ pub fn explain(drift: &[Drift]) -> String {
 #[cfg(test)]
 mod tests {
     use noctua_engine::build;
+    use noctua_scratch::Scratch;
 
     use super::*;
 
@@ -223,40 +224,22 @@ mod tests {
         (palette, text)
     }
 
-    /// A scratch directory that cleans up after itself.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("noctua-output-{name}"));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("create scratch");
-            Self(path)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn a_fresh_write_is_immediately_in_sync() {
         let (palette, text) = fixture();
-        let scratch = Scratch::new("fresh");
+        let scratch = Scratch::new("emit-output-fresh");
 
-        write(&scratch.0, &palette, "specs/noctua.toml", &text).expect("write");
-        let drift = check(&scratch.0, &palette, "specs/noctua.toml", &text).expect("check");
+        write(scratch.path(), &palette, "specs/noctua.toml", &text).expect("write");
+        let drift = check(scratch.path(), &palette, "specs/noctua.toml", &text).expect("check");
         assert!(drift.is_empty(), "{}", explain(&drift));
     }
 
     #[test]
     fn an_empty_directory_reports_everything_missing() {
         let (palette, text) = fixture();
-        let scratch = Scratch::new("empty");
+        let scratch = Scratch::new("emit-output-empty");
 
-        let drift = check(&scratch.0, &palette, "specs/noctua.toml", &text).expect("check");
+        let drift = check(scratch.path(), &palette, "specs/noctua.toml", &text).expect("check");
         assert_ne!(drift, [] as [Drift; 0]);
         assert!(drift.iter().all(|d| matches!(d, Drift::Missing(_))));
     }
@@ -265,15 +248,15 @@ mod tests {
     #[test]
     fn a_hand_edited_file_is_caught() {
         let (palette, text) = fixture();
-        let scratch = Scratch::new("edited");
-        write(&scratch.0, &palette, "specs/noctua.toml", &text).expect("write");
+        let scratch = Scratch::new("emit-output-edited");
+        write(scratch.path(), &palette, "specs/noctua.toml", &text).expect("write");
 
-        let victim = scratch.0.join("css/ochre-balanced.css");
+        let victim = scratch.path().join("css/ochre-balanced.css");
         let mut contents = std::fs::read_to_string(&victim).expect("read");
         contents.push_str("\n:root { --nc-accent-solid: #ff0000; }\n"); // allow-literal: fixture: a hand-edit the sync check must catch
         std::fs::write(&victim, contents).expect("write");
 
-        let drift = check(&scratch.0, &palette, "specs/noctua.toml", &text).expect("check");
+        let drift = check(scratch.path(), &palette, "specs/noctua.toml", &text).expect("check");
         assert_eq!(
             drift,
             vec![Drift::Changed("css/ochre-balanced.css".to_owned())]
@@ -292,16 +275,16 @@ mod tests {
     #[test]
     fn a_file_nothing_generates_is_reported_and_then_removed() {
         let (palette, text) = fixture();
-        let scratch = Scratch::new("stale");
-        write(&scratch.0, &palette, "specs/noctua.toml", &text).expect("write");
+        let scratch = Scratch::new("emit-output-stale");
+        write(scratch.path(), &palette, "specs/noctua.toml", &text).expect("write");
 
-        let orphan = scratch.0.join("css/leftover.css");
+        let orphan = scratch.path().join("css/leftover.css");
         std::fs::write(&orphan, "/* from a target that no longer exists */").expect("write");
 
-        let drift = check(&scratch.0, &palette, "specs/noctua.toml", &text).expect("check");
+        let drift = check(scratch.path(), &palette, "specs/noctua.toml", &text).expect("check");
         assert_eq!(drift, vec![Drift::Stale("css/leftover.css".to_owned())]);
 
-        write(&scratch.0, &palette, "specs/noctua.toml", &text).expect("rewrite");
+        write(scratch.path(), &palette, "specs/noctua.toml", &text).expect("rewrite");
         assert!(!orphan.exists(), "a rebuild must clear stale output");
     }
 
@@ -309,39 +292,47 @@ mod tests {
     #[test]
     fn build_output_from_the_generated_crate_is_not_mistaken_for_drift() {
         let (palette, text) = fixture();
-        let scratch = Scratch::new("byproducts");
-        write(&scratch.0, &palette, "specs/noctua.toml", &text).expect("write");
+        let scratch = Scratch::new("emit-output-byproducts");
+        write(scratch.path(), &palette, "specs/noctua.toml", &text).expect("write");
 
         // What `cargo build` inside system/rust leaves behind.
-        std::fs::create_dir_all(scratch.0.join("rust/target/debug")).expect("mkdir");
-        std::fs::write(scratch.0.join("rust/target/debug/libtokens.rlib"), "binary")
-            .expect("write");
-        std::fs::write(scratch.0.join("rust/Cargo.lock"), "# lockfile").expect("write");
+        std::fs::create_dir_all(scratch.path().join("rust/target/debug")).expect("mkdir");
+        std::fs::write(
+            scratch.path().join("rust/target/debug/libtokens.rlib"),
+            "binary",
+        )
+        .expect("write");
+        std::fs::write(scratch.path().join("rust/Cargo.lock"), "# lockfile").expect("write");
 
-        let drift = check(&scratch.0, &palette, "specs/noctua.toml", &text).expect("check");
+        let drift = check(scratch.path(), &palette, "specs/noctua.toml", &text).expect("check");
         assert!(drift.is_empty(), "{}", explain(&drift));
 
         // ...and a rebuild must not delete them either.
-        write(&scratch.0, &palette, "specs/noctua.toml", &text).expect("rewrite");
-        assert!(scratch.0.join("rust/target/debug/libtokens.rlib").exists());
-        assert!(scratch.0.join("rust/Cargo.lock").exists());
+        write(scratch.path(), &palette, "specs/noctua.toml", &text).expect("rewrite");
+        assert!(
+            scratch
+                .path()
+                .join("rust/target/debug/libtokens.rlib")
+                .exists()
+        );
+        assert!(scratch.path().join("rust/Cargo.lock").exists());
     }
 
     #[test]
     fn writing_twice_produces_identical_bytes() {
         let (palette, text) = fixture();
-        let scratch = Scratch::new("twice");
+        let scratch = Scratch::new("emit-output-twice");
 
-        write(&scratch.0, &palette, "specs/noctua.toml", &text).expect("write");
+        write(scratch.path(), &palette, "specs/noctua.toml", &text).expect("write");
         let first: Vec<String> = artifacts(&palette, "specs/noctua.toml", &text)
             .iter()
-            .map(|f| std::fs::read_to_string(scratch.0.join(&f.path)).expect("read"))
+            .map(|f| std::fs::read_to_string(scratch.path().join(&f.path)).expect("read"))
             .collect();
 
-        write(&scratch.0, &palette, "specs/noctua.toml", &text).expect("write again");
+        write(scratch.path(), &palette, "specs/noctua.toml", &text).expect("write again");
         let second: Vec<String> = artifacts(&palette, "specs/noctua.toml", &text)
             .iter()
-            .map(|f| std::fs::read_to_string(scratch.0.join(&f.path)).expect("read"))
+            .map(|f| std::fs::read_to_string(scratch.path().join(&f.path)).expect("read"))
             .collect();
 
         assert_eq!(first, second);
