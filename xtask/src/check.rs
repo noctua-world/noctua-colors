@@ -20,6 +20,46 @@ const CONSUMER_BUILDS_IN: &str = "examples";
 ///
 /// The first stage that fails, with what to do about it.
 pub(crate) fn run(root: &Path, spec_path: &Path, colors_only: bool) -> Result<(), String> {
+    gate(
+        colors_only,
+        || colors(root, spec_path),
+        |failures| workspace(root, failures),
+        || crate::sweep::after_a_passing_check(root),
+    )
+}
+
+/// The gate's stages in its order: `colors`, then `workspace` unless the run
+/// is a `part` of the gate — `--colors-only` — then the [`verdict`], which
+/// sweeps after a whole run that passed.
+///
+/// **One flag decides both what runs and whether the build directory is
+/// swept**, here and nowhere else, so no run sweeps after writing down only a
+/// part of the gate's builds.
+///
+/// # Errors
+///
+/// What `colors` could not read, or what the verdict returns.
+fn gate(
+    part: bool,
+    colors: impl FnOnce() -> Result<Vec<String>, String>,
+    workspace: impl FnOnce(&mut Vec<String>),
+    sweep: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut failures = colors()?;
+    if !part {
+        workspace(&mut failures);
+    }
+    verdict(&failures, part, sweep)
+}
+
+/// The gates over the colour system, which `--colors-only` runs alone: the
+/// specification, the quality gates and the generated output.
+///
+/// # Errors
+///
+/// Only when the spec or `system/` cannot be read. A gate that fails is a
+/// returned failure, so the remaining gates still run.
+fn colors(root: &Path, spec_path: &Path) -> Result<Vec<String>, String> {
     let mut failures: Vec<String> = Vec::new();
 
     ui::heading("specification");
@@ -35,37 +75,37 @@ pub(crate) fn run(root: &Path, spec_path: &Path, colors_only: bool) -> Result<()
     ui::heading("generated output");
     failures.extend(generated_output(root, spec_path, &palette)?);
 
-    if !colors_only {
-        ui::gap();
-        ui::heading("workspace");
-        for (label, args) in [
-            ("formatting", vec!["fmt", "--all", "--check"]),
-            (
-                "lints",
-                vec![
-                    "clippy",
-                    "--workspace",
-                    "--all-targets",
-                    "--",
-                    "-D",
-                    "warnings",
-                ],
-            ),
-            ("tests", vec!["test", "--workspace", "--quiet"]),
-        ] {
-            match cargo(root, &args) {
-                Ok(()) => ui::ok(label),
-                Err(error) => {
-                    ui::failure(&format!("{label}:\n{error}"));
-                    failures.push(label.to_owned());
-                }
+    Ok(failures)
+}
+
+/// The gates over the whole workspace, which `--colors-only` does not run:
+/// formatting, lints and tests.
+fn workspace(root: &Path, failures: &mut Vec<String>) {
+    ui::gap();
+    ui::heading("workspace");
+    for (label, args) in [
+        ("formatting", vec!["fmt", "--all", "--check"]),
+        (
+            "lints",
+            vec![
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        ),
+        ("tests", vec!["test", "--workspace", "--quiet"]),
+    ] {
+        match cargo(root, &args) {
+            Ok(()) => ui::ok(label),
+            Err(error) => {
+                ui::failure(&format!("{label}:\n{error}"));
+                failures.push(label.to_owned());
             }
         }
     }
-
-    verdict(&failures, colors_only, || {
-        crate::sweep::after_a_passing_check(root)
-    })
 }
 
 /// The verdict on a run of the gate that found `failures`, and after a whole
@@ -492,6 +532,61 @@ mod tests {
             refused.is_err_and(|why| why.contains("a refusal")),
             "a sweep that refused passed the run"
         );
+    }
+
+    /// The flag that leaves the workspace's gates out of a run is the one
+    /// that keeps the sweep from it: a part of the gate — `--colors-only` —
+    /// runs the colour system's gates alone and sweeps nothing, whatever they
+    /// found, where it would otherwise write down only its own builds and
+    /// remove the rest; a whole run runs both and sweeps where both passed;
+    /// and gates that could not read the spec stop the run there.
+    #[test]
+    fn a_part_of_the_gate_runs_that_part_and_sweeps_nothing() {
+        // A whole run or a part, the stage that fails ("unread": the colour
+        // system's could not read the spec), the stages that ran, and whether
+        // the run passed.
+        let cases: [(bool, Option<&str>, &[&str], bool); 8] = [
+            (false, None, &["colors", "workspace", "sweep"], true),
+            (false, Some("colors"), &["colors", "workspace"], false),
+            (false, Some("workspace"), &["colors", "workspace"], false),
+            (false, Some("unread"), &["colors"], false),
+            (true, None, &["colors"], true),
+            (true, Some("colors"), &["colors"], false),
+            (true, Some("workspace"), &["colors"], true),
+            (true, Some("unread"), &["colors"], false),
+        ];
+        for (part, failing, expected, passes) in cases {
+            let ran = std::cell::RefCell::new(Vec::new());
+            let stage = |name: &'static str| {
+                ran.borrow_mut().push(name);
+                if failing == Some(name) {
+                    vec![format!("{name} failed")]
+                } else {
+                    Vec::new()
+                }
+            };
+            let verdict = super::gate(
+                part,
+                || {
+                    let found = stage("colors");
+                    if failing == Some("unread") {
+                        Err("the spec could not be read".to_owned())
+                    } else {
+                        Ok(found)
+                    }
+                },
+                |failures| failures.extend(stage("workspace")),
+                || {
+                    ran.borrow_mut().push("sweep");
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                (ran.take().as_slice(), verdict.is_ok()),
+                (expected, passes),
+                "a run of a part of the gate: {part}, where {failing:?} fails"
+            );
+        }
     }
 
     /// Every directory a test in this repository writes in is a scratch of
