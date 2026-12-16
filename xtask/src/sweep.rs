@@ -4165,6 +4165,30 @@ fn held() {{
         );
     }
 
+    /// Two files of two lengths are not one file, though they were written at
+    /// one time: the clock stamps files written within one tick of it with
+    /// one time, so a unit's output and an unrelated file of another length
+    /// can share a time to the nanosecond, and the time alone would take the
+    /// one for a link of the other. Taken for that link in [`uplifted`], it
+    /// would hide the unit whose output holds the file's bytes.
+    #[test]
+    fn a_file_of_another_length_written_at_the_same_time_is_not_the_same_file() {
+        let scratch = Scratch::new("sweep-another-length");
+        let root = scratch.path();
+        write(
+            root,
+            &[("unit/out/b", "a binary"), ("longer", "a longer binary")],
+        );
+        let at = SystemTime::now() - Duration::from_secs(60);
+        written_at(&root.join("unit/out/b"), at);
+        written_at(&root.join("longer"), at);
+        assert_eq!(
+            sameness(&root.join("unit/out/b"), &root.join("longer")),
+            None,
+            "a file of another length, written at the same time, is taken for the same file"
+        );
+    }
+
     /// One report is one unit's, and each file it names is placed by what it
     /// is: a link in the unit whose output it is alone, of its length and its
     /// time, though an earlier version's output, compiled at another time,
