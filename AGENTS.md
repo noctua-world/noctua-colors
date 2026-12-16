@@ -265,8 +265,12 @@ so a build directory grows without bound (the measurement is in the module's hea
 cargo this tool starts goes through one door (`check::cargo_command`), which notes it; after the
 verdict each one that builds is asked again, in its own directory and build directory, with
 `--message-format=json` and nothing else changed, every unit cargo reports is placed in the
-directory it is — an uplifted file by the unit whose output it is a link or a copy of — and what
-nothing places is a refusal rather than a guess. Cargo's two directories are read apart, as
+directory it is — an uplifted file by the unit whose output it is a link of, as the system says,
+or where none is, a copy of — and what nothing places is a refusal rather than a guess. One
+report is one unit's, so its files are placed in the one unit they are all of: an earlier
+version's output can hold the same bytes as one the build uplifts — a DLL's kept the earlier
+release unit on Windows — and the report's `rlib`, which names its version, says which; two units
+no file tells apart are both kept. Cargo's two directories are read apart, as
 `cargo metadata` names them for each cargo: its units are in the build directory, which
 `build.build-dir` moves, and what it uplifts is in the target directory. What the gate's builds
 use is written down in the workspace's build directory, filed by verb and by workspace so two

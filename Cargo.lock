@@ -1513,6 +1513,7 @@ dependencies = [
  "noctua-spec",
  "notify",
  "notify-debouncer-full",
+ "same-file",
  "serde_json",
  "tiny_http",
  "wasm-bindgen-cli-support",
