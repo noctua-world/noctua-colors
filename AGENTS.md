@@ -178,7 +178,10 @@ crates/noctua-docs/    the documentation site's generator (maud), two locales. R
                        system/ only
 crates/noctua-wasm/    browser bindings over the engine, for the site's playground
 crates/noctua-colors/  the facade crate that holds the name on crates.io. No code
-xtask/                 the six verbs, plus the wasm bundle build
+crates/noctua-scratch/ the directory every test writes in, taken away however it ends.
+                       A dev-dependency only, never published
+xtask/                 the six verbs, plus the wasm bundle build and the build
+                       directory's sweep
 specs/noctua.toml      the spec — the only file a developer edits
 system/                the published colour system. COMMITTED. Never hand-edited;
                        only `build --system` and `release` write here
@@ -234,6 +237,7 @@ output disagree about what shipped.
 ```bash
 cargo xtask build                      # compile the spec into target/system/ — scratch
 cargo xtask build --system             # ...into system/, the published colour system
+cargo xtask build --sweep              # the build directory, kept to what this tool's builds use
 cargo xtask check                      # the single gate
 cargo xtask dev                        # watch the spec, rebuild, serve with live reload
 cargo xtask export                     # copy system/ into every registered consumer
@@ -250,7 +254,70 @@ verb or it does not ship. `just` offers one-word aliases and is never the only p
 spec; the generated crate compiles; `examples/consumer-rust` runs; `package.json` is coherent;
 then `cargo fmt --check`, clippy with warnings denied, and the tests. **`--colors-only` skips
 those last three**, for a fast loop while tuning colours on a developer's machine. CI must never
-pass it.
+pass it. A step that fails reports both of cargo's streams, bounded (`check::failure_report`):
+a failing test's name and panic are in the harness's failures section on standard output, and
+standard error says only which binary failed, so a report of one stream names no test.
+
+**A passing `check` sweeps the build directory** (`xtask/src/sweep.rs`). Cargo removes nothing it
+built: a change to a feature, a profile, a dependency's version or the compiler gives a unit a
+directory of its own beside the one it had, and an incremental session is kept per unit beside it,
+so a build directory grows without bound (the measurement is in the module's header). Every
+cargo this tool starts goes through one door (`check::cargo_command`), which notes it; after the
+verdict each one that builds is asked again, in its own directory and build directory, with
+`--message-format=json` and nothing else changed, every unit cargo reports is placed in the
+directory it is — an uplifted file by the unit whose output it is a link of, told by the length
+and the time a link shares with its file and two compilations do not, or where none is, a copy
+of by its bytes — and what nothing places is a refusal rather than a guess. One
+report is one unit's, so its files are placed in the one unit they are all of: an earlier
+version's output can hold the same bytes as one the build uplifts — a DLL's kept the earlier
+release unit on Windows — and the report's `rlib`, which names its version, says which; two units
+no file tells apart are both kept. Cargo's two directories are read apart, as
+`cargo metadata` names them for each cargo: its units are in the build directory, which
+`build.build-dir` moves, and what it uplifts is in the target directory. What the gate's builds
+use is written down in the workspace's build directory, filed by verb and by workspace so two
+checkouts sharing one keep each other's units, with this tool's own build as the `xtask` alias runs
+it (a test fails where the two differ), and what a `build` of the site uses apart, so the playground
+`check` does not build survives it — without this tool's build, which `dev` would otherwise compile,
+edit by edit, inside every rebuild of the site. Then every profile of the build directories those
+builds used — a build directory's own, and a target's under it — each under cargo's own locks, loses
+every unit no record of this compiler names, every unit whose fingerprint names another compiler,
+every incremental directory of no unit kept or left, and the layout cargo wrote before units had
+directories of their own; and a record of a checkout no longer there keeps nothing and goes, while
+one that names no checkout — another tool's sharing the directory — keeps what it names. **A unit
+started since this checkout's gate last wrote its record is left for the next sweep** (or since the
+run began, where that is earlier): cargo holds none of those locks while it runs what it built, and
+a test run beside the sweep — this checkout's, or another checkout's gate sharing the directory —
+may be about to run it; an earlier cargo's layout is left whole where it started a unit of it since,
+as it keeps every unit's files in the same few directories. The sweep opens those locks for writing,
+as cargo does; where cargo takes none — a file system that keeps no locks, and on Linux an NFS
+mount, where it tries none — the sweep goes on without them as one more cargo there would.
+**That is all such a run is kept**: cargo writes nothing for a unit it finds
+fresh, so a unit started before that line which the run reuses and no record names — a hand-run
+`cargo test` of a shape the gate does not ask, another checkout's gate that has not passed since it
+built — goes from under it, and the run fails with cargo's `could not execute process` until it is
+run again. A file saved while a run ran that does not build yet makes a cargo the census asks again
+refuse: then the verb that passed says so, writes nothing down, removes nothing, and still passes.
+`--colors-only` writes nothing down and sweeps nothing. `cargo xtask build --sweep` is the sweep
+alone, drawing the gate's line and so refusing where no `check` has written its record, and keeping
+what the last records name and what this tool's own build uses now, which no record names once a
+version, a dependency or a profile has moved it. A build this tool did not make in a directory it
+sweeps — an editor's `cargo check` sharing it, a hand-run `cargo build`, another project's sharing a
+`CARGO_TARGET_DIR` and writing no record — is removed by the first sweep after a gate that passed
+since it was built, so such a tool is given a build directory of its own: its own target directory —
+anywhere, inside the target directory too (rust-analyzer's `cargo.targetDir = true`), which the
+sweep never enters — and, where `build.build-dir` is set, which moves the build directory away from
+every target directory, its own `build.build-dir` as well (`CARGO_BUILD_BUILD_DIR` in its
+environment). Every cargo a step adds goes through the door, or the sweep removes its units and the
+next run builds them again; a test fails on a cargo this tool starts any other way. The generated
+crate and `examples/consumer-rust` build into `generated-crate/` and `examples/` inside the target
+directory, wherever `CARGO_TARGET_DIR` moves it, and the record names the build directories they
+used, so the sweep reaches them. What a step reads of a build — the playground's module, which
+`build` hands wasm-bindgen — it takes where cargo reports it wrote it, never from a path under the
+default target directory: a module an earlier build left there is not this build's, and a test
+fails where the read does not follow a target directory `CARGO_TARGET_DIR` or `build.target-dir`
+moves. **xtask's `rust-version` is the cargo whose build directory the census reads**, 1.100, the
+first to give each unit a directory of its own; under a lower floor an earlier cargo runs the whole
+gate and fails it in a census that places nothing, and a test fails on that floor.
 
 **Two versions, on two clocks.** The colour system's is the spec's `[system]` table: what a tag
 means, what both registries publish, what `TOKEN-POLICY.md` governs. The compiler's is
@@ -663,6 +730,15 @@ comparison against a sentinel a function returns verbatim *is* the assertion. An
 virtual workspace with no root package, so a root `tests/` of test code would never run:
 integration tests live in the crate they exercise.
 
+**Every directory a test writes in is a scratch of `crates/noctua-scratch`**: one path for each
+name a test gives it, removed when its test ends — passed, failed or panicked — and what a run
+stopped by a signal left removed by the next scratch of that name and by the first scratch of every
+later process, each under the lock a running test's scratch holds, so neither removes one in use.
+Its locks stay, empty, one for each name. A directory made in the temporary directory any other
+way stays behind for every run that fails, and one named by its process's id is never found again,
+so a test in `xtask/src/check.rs` fails on a `temp_dir()` or a `CARGO_TARGET_TMPDIR` in any other
+Rust source.
+
 ## Conventions
 
 - **Naming.** Test names are sentences stating the property checked
@@ -681,7 +757,9 @@ integration tests live in the crate they exercise.
 ## Dependencies
 
 Each third-party crate has one job, and adding another is a conversation with the developer
-first (`NOCTUA.md §2.3`). Versions live in `Cargo.toml`, pinned by `Cargo.lock`.
+first (`NOCTUA.md §2.3`). Versions live in `Cargo.toml`, pinned by `Cargo.lock`. A test in
+`xtask/src/check.rs` holds this table to the crates the members depend on, as `cargo metadata`
+lists them, both ways: a crate with no row, or a row of no crate, fails `check`.
 
 | Crate | For |
 |---|---|

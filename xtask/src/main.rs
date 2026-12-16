@@ -20,6 +20,7 @@ mod packaging;
 mod release;
 mod serve;
 mod site;
+mod sweep;
 mod ui;
 mod wasm;
 
@@ -59,6 +60,19 @@ enum Command {
         /// side effect of testing.
         #[arg(long)]
         system: bool,
+
+        /// Sweep the build directory of what this tool's builds do not use instead.
+        ///
+        /// Every unit no record of the last `check` or `build` names and this
+        /// tool's own build does not use now, every unit of another compiler,
+        /// the incremental directories of none and cargo's earlier layout,
+        /// each profile's removed under cargo's own lock. What was built since
+        /// the last `check` wrote its record is left, as a cargo beside this
+        /// one may be about to run it; what such a cargo reuses from before is
+        /// not. Refused where no `check` has written its record. `check` does
+        /// it after a pass; this is the same step alone.
+        #[arg(long, conflicts_with_all = ["no_site", "system"])]
+        sweep: bool,
     },
 
     /// Validate the spec, run every quality gate, and verify system/ is in sync.
@@ -139,9 +153,10 @@ fn main() -> ExitCode {
     let spec = root.join(&cli.spec);
 
     let outcome = match cli.command {
-        Command::Build { no_site, system } => {
-            build::all(&root, &spec, !no_site, system).map(|_| ())
-        }
+        Command::Build { sweep: true, .. } => sweep::run(&root),
+        Command::Build {
+            no_site, system, ..
+        } => build::all(&root, &spec, !no_site, system).map(|_| ()),
         Command::Check { colors_only } => check::run(&root, &spec, colors_only),
         Command::Dev { port } => dev::run(&root, &spec, port),
         Command::Export { dry_run } => export::run(&root, &spec, dry_run),

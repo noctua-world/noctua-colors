@@ -120,6 +120,12 @@ pub(crate) fn all(
         // is safe: you can look at a change before deciding to publish it.
         let written = site::build(root, &destination(root, publish))?;
         site::report(root, written);
+        // **What the site's builds use, written down as `build`'s**, so the
+        // sweep after a `check`, which builds no playground, keeps it
+        // (`xtask/src/sweep.rs`).
+        crate::sweep::after_a_build(root).map_err(|why| {
+            format!("the site was built, and what its builds use was not written down: {why}")
+        })?;
     }
     Ok(palette)
 }

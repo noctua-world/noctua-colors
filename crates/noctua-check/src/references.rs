@@ -302,7 +302,8 @@ mod tests {
     /// no gate, because it reads as coverage.
     #[test]
     fn a_mistyped_token_is_caught_with_its_file_and_line() {
-        let root = std::env::temp_dir().join("noctua-references-gate");
+        let scratch = noctua_scratch::Scratch::new("check-references-gate");
+        let root = scratch.path();
         let consumer = root.join("examples/broken");
         std::fs::create_dir_all(&consumer).expect("temp tree");
         std::fs::write(
@@ -311,8 +312,7 @@ mod tests {
         )
         .expect("write");
 
-        let report = check(&root, [STYLESHEET]);
-        std::fs::remove_dir_all(&root).ok();
+        let report = check(root, [STYLESHEET]);
 
         let failures = report.failures();
         assert_eq!(failures.len(), 1, "{}", report.summary());

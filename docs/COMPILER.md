@@ -338,6 +338,7 @@ alias for each; neither is required.
 |---|---|
 | `cargo xtask build` | Compile the spec into `target/system/` — a gitignored scratch tree — and render the site |
 | `cargo xtask build --system` | The same, writing the published `system/` |
+| `cargo xtask build --sweep` | Remove from the build directory what this tool's builds do not use; a passing `check` does it too |
 | `cargo xtask check` | Validate the spec, run every gate, verify `system/`, then fmt, lints and tests |
 | `cargo xtask dev` | Watch the spec and the site, rebuild, serve with live reload |
 | `cargo xtask export` | Copy `system/` into every consumer registered in the spec |

@@ -16,5 +16,9 @@ noctua-core.workspace = true
 noctua-engine.workspace = true
 noctua-spec.workspace = true
 
+[dev-dependencies]
+# Every directory a test writes in.
+noctua-scratch.workspace = true
+
 [lints]
 workspace = true

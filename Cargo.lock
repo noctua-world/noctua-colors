@@ -628,6 +628,7 @@ dependencies = [
  "indexmap",
  "noctua-core",
  "noctua-engine",
+ "noctua-scratch",
  "noctua-spec",
 ]
 
@@ -661,6 +662,7 @@ dependencies = [
  "noctua-check",
  "noctua-core",
  "noctua-engine",
+ "noctua-scratch",
  "noctua-spec",
  "serde_json",
  "toml",
@@ -676,6 +678,10 @@ dependencies = [
  "proptest",
  "thiserror",
 ]
+
+[[package]]
+name = "noctua-scratch"
+version = "0.1.1"
 
 [[package]]
 name = "noctua-spec"
@@ -1503,6 +1509,7 @@ dependencies = [
  "noctua-docs",
  "noctua-emit",
  "noctua-engine",
+ "noctua-scratch",
  "noctua-spec",
  "notify",
  "notify-debouncer-full",

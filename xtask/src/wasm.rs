@@ -25,8 +25,8 @@
 //! on without a bundle. The site still renders every palette, every ramp and
 //! every gate; the editor is what goes missing.
 
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use crate::ui;
 
@@ -53,35 +53,8 @@ pub(crate) fn build(root: &Path, site_root: &Path) -> Result<bool, String> {
         return Ok(false);
     }
 
-    let status = Command::new(env!("CARGO"))
-        .current_dir(root)
-        .args([
-            "build",
-            "--quiet",
-            "--package",
-            "noctua-wasm",
-            "--target",
-            TARGET,
-            "--release",
-        ])
-        .status()
-        .map_err(|error| format!("could not run cargo: {error}"))?;
-
-    if !status.success() {
-        return Err("noctua-wasm did not compile for the browser".to_owned());
-    }
-
-    let artifact = root
-        .join("target")
-        .join(TARGET)
-        .join("release")
-        .join("noctua_wasm.wasm");
-
     let out = site_root.join(OUTPUT_DIR);
-    std::fs::create_dir_all(&out)
-        .map_err(|error| format!("could not create {}: {error}", out.display()))?;
-
-    bindgen(&artifact, &out)?;
+    bound(root, "noctua-wasm", &out, bindgen)?;
     verify_bindings(root, &out)?;
 
     let bytes = OUTPUT_FILES
@@ -92,6 +65,89 @@ pub(crate) fn build(root: &Path, site_root: &Path) -> Result<bool, String> {
     ui::ok(&format!("playground bundle, {} KB", bytes / 1024));
 
     Ok(true)
+}
+
+/// Compiles `package` for the browser and hands `bind` the module cargo
+/// reports it wrote, with `out`, made for what `bind` writes there: `build`
+/// binds `noctua-wasm`'s with wasm-bindgen.
+///
+/// # Errors
+///
+/// Returns why `package` did not compile, why `out` could not be made, or
+/// why `bind` failed.
+pub(crate) fn bound(
+    root: &Path,
+    package: &str,
+    out: &Path,
+    bind: impl FnOnce(&Path, &Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let module = compile(root, package)?;
+    std::fs::create_dir_all(out)
+        .map_err(|error| format!("could not create {}: {error}", out.display()))?;
+    bind(&module, out)
+}
+
+/// Compiles `package` for the browser, in release, and returns the module
+/// cargo reports it wrote.
+///
+/// **Where cargo says it wrote it**, not where a default `target/` would
+/// have it: `CARGO_TARGET_DIR` and `build.target-dir` move the build, and a
+/// module an earlier build left in `target/` would be handed to wasm-bindgen
+/// in its place without a word — the site shipping a playground the sources
+/// no longer make.
+///
+/// # Errors
+///
+/// Returns that cargo could not run, that `package` did not compile, or that
+/// cargo reported no module of it.
+fn compile(root: &Path, package: &str) -> Result<PathBuf, String> {
+    let output = crate::check::cargo_command(
+        root,
+        &[
+            "build",
+            "--quiet",
+            "--message-format=json-render-diagnostics",
+            "--package",
+            package,
+            "--target",
+            TARGET,
+            "--release",
+        ],
+        None,
+    )
+    // What the compiler says, rendered where the developer reads it; what
+    // cargo wrote, on stdout, where this reads it.
+    .stderr(Stdio::inherit())
+    .output()
+    .map_err(|error| format!("could not run cargo: {error}"))?;
+
+    if !output.status.success() {
+        return Err(format!("{package} did not compile for the browser"));
+    }
+
+    module_of(&output.stdout, package).ok_or_else(|| {
+        format!("cargo compiled {package} for the browser and reported no module of it")
+    })
+}
+
+/// The module among `messages` — cargo's, one JSON object a line — that
+/// cargo reports it wrote for `package`'s library: the `.wasm` file of its
+/// `compiler-artifact`.
+fn module_of(messages: &[u8], package: &str) -> Option<PathBuf> {
+    // A library is named by its crate: the package's name, hyphens as
+    // underscores.
+    let library = package.replace('-', "_");
+    String::from_utf8_lossy(messages)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| {
+            message["reason"] == "compiler-artifact"
+                && message["target"]["name"] == library.as_str()
+        })
+        .filter_map(|message| message["filenames"].as_array().cloned())
+        .flatten()
+        .filter_map(|name| name.as_str().map(PathBuf::from))
+        .find(|path| path.extension().is_some_and(|kind| kind == "wasm"))
 }
 
 /// Runs wasm-bindgen over the compiled artifact.
