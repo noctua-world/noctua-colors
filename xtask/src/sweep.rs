@@ -4095,7 +4095,7 @@ fn held() {{
     /// system's clock share one. A link is the file it links, as the system
     /// says, and a copy is not.
     #[test]
-    fn an_uplifted_copy_is_the_same_file_as_what_it_copies() {
+    fn an_uplifted_copy_is_the_same_bytes_as_what_it_copies_and_only_a_link_the_same_file() {
         let scratch = Scratch::new("sweep-copy");
         let root = scratch.path();
         write(root, &[("unit/out/b", "a binary"), ("other", "a binarY")]);
