@@ -254,7 +254,9 @@ verb or it does not ship. `just` offers one-word aliases and is never the only p
 spec; the generated crate compiles; `examples/consumer-rust` runs; `package.json` is coherent;
 then `cargo fmt --check`, clippy with warnings denied, and the tests. **`--colors-only` skips
 those last three**, for a fast loop while tuning colours on a developer's machine. CI must never
-pass it.
+pass it. A step that fails reports both of cargo's streams, bounded (`check::failure_report`):
+a failing test's name and panic are in the harness's failures section on standard output, and
+standard error says only which binary failed, so a report of one stream names no test.
 
 **A passing `check` sweeps the build directory** (`xtask/src/sweep.rs`). Cargo removes nothing it
 built: a change to a feature, a profile, a dependency's version or the compiler gives a unit a

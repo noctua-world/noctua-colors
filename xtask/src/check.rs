@@ -310,17 +310,149 @@ fn run_cargo(directory: &Path, args: &[&str], target: Option<&Path>) -> Result<(
     if output.status.success() {
         return Ok(());
     }
+    Err(failure_report(
+        &output.status,
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    ))
+}
 
-    let mut message = String::from_utf8_lossy(&output.stderr).into_owned();
-    if message.trim().is_empty() {
-        message = String::from_utf8_lossy(&output.stdout).into_owned();
+/// How many of a failing test's own lines the report keeps of one that wrote
+/// more than both together: its first, and its last, where its panic is.
+const TEST_LINES: (usize, usize) = (50, 150);
+
+/// How many of the failing tests' own lines the report keeps in all. The
+/// tests past it are still named, in the harness's list of them.
+const FAILURES_LINES: usize = 1000;
+
+/// How many lines of anything else cargo wrote the report keeps: its first,
+/// where a compiler's first error is, and its last, where cargo says which
+/// step failed.
+const CARGO_LINES: (usize, usize) = (30, 10);
+
+/// What a cargo that exited with `status` wrote, kept to what identifies the
+/// failure, so the gate's verdict below it is not buried.
+///
+/// **Both of its streams.** A failing `cargo test` writes each failing test's
+/// name and its own output — its panic among it — to standard output, in the
+/// harness's failures section, and only which binary failed to standard
+/// error: the error alone once left CI with no test's name. Of standard
+/// output, every failures section, each test's lines whole up to
+/// [`TEST_LINES`] and [`FAILURES_LINES`] in all, without the harness's
+/// progress; where it has none — a formatting diff, a test binary that
+/// died — its first and last lines. Of standard error, its first and last.
+fn failure_report(status: &impl std::fmt::Display, stdout: &str, stderr: &str) -> String {
+    let out: Vec<&str> = stdout.lines().collect();
+    let mut parts = failures_sections(&out);
+    if parts.is_empty() {
+        parts.push(bounded(trimmed(&out), CARGO_LINES));
     }
-    // Enough to identify the problem without burying the summary.
-    Err(message.lines().take(30).collect::<Vec<_>>().join("\n"))
+    let err: Vec<&str> = stderr.lines().collect();
+    parts.push(bounded(trimmed(&err), CARGO_LINES));
+    let report = parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .map(|part| part.join("\n"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if report.is_empty() {
+        format!("cargo failed, writing nothing ({status})")
+    } else {
+        report
+    }
+}
+
+/// Every failures section the test harness wrote among `lines`: from its
+/// `failures:` to its `test result:`, each failing test's own lines after its
+/// `---- <name> stdout ----`, then the list naming every failing test.
+fn failures_sections(lines: &[&str]) -> Vec<Vec<String>> {
+    let mut sections = Vec::new();
+    let mut at = 0;
+    while let Some(start) = lines[at..]
+        .iter()
+        .position(|line| line.trim_end() == "failures:")
+        .map(|found| at + found)
+    {
+        let end = lines[start..]
+            .iter()
+            .position(|line| line.starts_with("test result: "))
+            .map_or(lines.len(), |found| start + found + 1);
+        sections.push(failures_section(&lines[start..end]));
+        at = end;
+    }
+    sections
+}
+
+/// One failures section, each test's own lines kept to [`TEST_LINES`] and
+/// all of them to [`FAILURES_LINES`].
+fn failures_section(lines: &[&str]) -> Vec<String> {
+    // The list naming every failing test begins at the section's last
+    // `failures:`, past every line a test wrote, which may say anything.
+    let list = lines
+        .iter()
+        .rposition(|line| line.trim_end() == "failures:")
+        .filter(|&found| found > 0)
+        .unwrap_or(lines.len());
+    let starts: Vec<usize> = (0..list)
+        .filter(|&at| {
+            let line = lines[at].trim_end();
+            line.starts_with("---- ") && line.ends_with(" stdout ----")
+        })
+        .collect();
+    let first = starts.first().copied().unwrap_or(list);
+    let mut kept: Vec<String> = lines[..first].iter().map(|&line| line.to_owned()).collect();
+    let mut spent = 0;
+    for (index, &start) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(list);
+        let own = bounded(&lines[start..end], TEST_LINES);
+        if spent + own.len() > FAILURES_LINES {
+            kept.push(format!(
+                "[the lines of {} more failing test(s) left out; each is named below]",
+                starts.len() - index
+            ));
+            kept.push(String::new());
+            break;
+        }
+        spent += own.len();
+        kept.extend(own);
+    }
+    kept.extend(lines[list..].iter().map(|&line| line.to_owned()));
+    kept
+}
+
+/// `lines`, or their first and last as many as `(head, tail)` says, and how
+/// many were left out between.
+fn bounded(lines: &[&str], (head, tail): (usize, usize)) -> Vec<String> {
+    if lines.len() <= head + tail {
+        return lines.iter().map(|&line| line.to_owned()).collect();
+    }
+    let mut kept: Vec<String> = lines[..head].iter().map(|&line| line.to_owned()).collect();
+    kept.push(format!("[{} line(s) left out]", lines.len() - head - tail));
+    kept.extend(
+        lines[lines.len() - tail..]
+            .iter()
+            .map(|&line| line.to_owned()),
+    );
+    kept
+}
+
+/// `lines` without the blank lines they begin and end with.
+fn trimmed<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
+    let start = lines
+        .iter()
+        .position(|line| !line.trim().is_empty())
+        .unwrap_or(lines.len());
+    let end = lines
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map_or(start, |last| last + 1);
+    &lines[start..end]
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     fn shipped_palette() -> noctua_engine::Palette {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../specs/noctua.toml");
         noctua_engine::build(&noctua_spec::load(path).expect("valid")).expect("builds")
@@ -587,6 +719,255 @@ mod tests {
                 "a run of a part of the gate: {part}, where {failing:?} fails"
             );
         }
+    }
+
+    /// What a failing binary's test harness wrote to standard output under
+    /// `cargo test --quiet`, as it writes it: two of three tests failed.
+    const A_FAILING_BINARY: &str = "
+running 3 tests
+tests::fails_plainly --- FAILED
+. 2/3
+tests::fails_with_output --- FAILED
+
+failures:
+
+---- tests::fails_plainly stdout ----
+
+thread 'tests::fails_plainly' (469945) panicked at src/main.rs:17:9:
+multi
+line
+panic
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::fails_with_output stdout ----
+a line the test printed
+a line on its stderr
+
+thread 'tests::fails_with_output' (469946) panicked at src/main.rs:12:9:
+assertion `left == right` failed: the two differ
+  left: 1
+ right: 2
+
+
+failures:
+    tests::fails_plainly
+    tests::fails_with_output
+
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+";
+
+    /// What cargo wrote to standard error when a test of this tool failed in
+    /// CI, and nothing else.
+    const CARGO_SAID: &str = "\nerror: test failed, to rerun pass `-p xtask --bin xtask`\n";
+
+    /// A failing `cargo test` names each failing test and gives its panic on
+    /// standard output, after every binary that passed, and says only which
+    /// binary failed on standard error. Reporting standard error alone once
+    /// left CI with no test's name. The report carries both, the harness's
+    /// failures section whole and cargo's error after it, and not the
+    /// harness's progress, which would bury them.
+    #[test]
+    fn a_failing_test_s_name_and_panic_reach_the_report() {
+        let mut stdout = String::new();
+        for _ in 0..40 {
+            stdout.push_str(
+                "\nrunning 12 tests\n............\ntest result: ok. 12 passed; 0 failed; \
+                 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n",
+            );
+        }
+        stdout.push_str(A_FAILING_BINARY);
+        let report = super::failure_report(&"exit status: 101", &stdout, CARGO_SAID);
+        for said in [
+            "failures:\n\n---- tests::fails_plainly stdout ----\n\n\
+             thread 'tests::fails_plainly' (469945) panicked at src/main.rs:17:9:\nmulti\nline\n\
+             panic\n",
+            "---- tests::fails_with_output stdout ----\na line the test printed\n",
+            "thread 'tests::fails_with_output' (469946) panicked at src/main.rs:12:9:\n\
+             assertion `left == right` failed: the two differ\n  left: 1\n right: 2\n",
+            "\nfailures:\n    tests::fails_plainly\n    tests::fails_with_output\n\n\
+             test result: FAILED. 1 passed; 2 failed;",
+        ] {
+            assert!(
+                report.contains(said),
+                "the report leaves out {said:?}:\n{report}"
+            );
+        }
+        assert!(
+            report.ends_with("\n\nerror: test failed, to rerun pass `-p xtask --bin xtask`"),
+            "the report does not end with cargo's error:\n{report}"
+        );
+        for progress in ["running ", "test result: ok.", "......", "--- FAILED"] {
+            assert!(
+                !report.contains(progress),
+                "the report carries the harness's progress {progress:?}:\n{report}"
+            );
+        }
+    }
+
+    /// A failure cargo wrote to standard error alone — a test that does not
+    /// compile — is reported: its first lines, where the compiler's first
+    /// error is, and its last, where cargo says what it could not build, with
+    /// how many were left out between. And a cargo that failed writing
+    /// nothing says so, with how it exited.
+    #[test]
+    fn a_failure_on_standard_error_alone_is_reported() {
+        let (head, tail) = super::CARGO_LINES;
+        let first = "error[E0425]: cannot find value `palette` in this scope";
+        let last = "error: could not compile `xtask` (bin \"xtask\" test) due to 1 previous error";
+        let mut stderr = format!("{first}\n  --> xtask/src/check.rs:68:9\n");
+        for line in 0..80 {
+            let _ = writeln!(stderr, "   | line {line} of the diagnostic");
+        }
+        stderr.push_str(last);
+        stderr.push('\n');
+        let report = super::failure_report(&"exit status: 101", "", &stderr);
+        assert!(
+            report.starts_with(first) && report.ends_with(last),
+            "the report does not carry the compiler's first error and cargo's last:\n{report}"
+        );
+        let left_out = 83 - head - tail;
+        assert!(
+            report.contains(&format!("\n[{left_out} line(s) left out]\n")),
+            "the report does not say how many lines it left out:\n{report}"
+        );
+        assert_eq!(
+            report.lines().count(),
+            head + tail + 1,
+            "the report is not bounded:\n{report}"
+        );
+
+        assert_eq!(
+            super::failure_report(&"exit code: 0xc0000005", "\n", ""),
+            "cargo failed, writing nothing (exit code: 0xc0000005)"
+        );
+    }
+
+    /// Where standard output holds no failures section — a formatting diff, a
+    /// test binary that died before its harness could write one — its first
+    /// and last lines are reported before standard error's, where the dying
+    /// binary said what killed it.
+    #[test]
+    fn standard_output_without_a_failures_section_is_reported_first_and_last() {
+        let diff = "Diff in xtask/src/check.rs:12:\n-use std::path::Path;\n+use std::path::{Path};";
+        assert_eq!(
+            super::failure_report(&"exit status: 1", &format!("{diff}\n"), ""),
+            diff
+        );
+
+        let (head, tail) = super::CARGO_LINES;
+        let mut stdout = String::new();
+        for binary in 0..40 {
+            let _ = writeln!(
+                stdout,
+                "\nrunning 12 tests\n............\ntest result: ok. binary {binary}\n"
+            );
+        }
+        stdout.push_str("\nrunning 3 tests\n..\n");
+        let died = "thread 'tests::deep' has overflowed its stack\nfatal runtime error: stack \
+                    overflow\nerror: test failed, to rerun pass `-p xtask --bin xtask`\n\n\
+                    Caused by:\n  process didn't exit successfully: `xtask.exe --quiet` (exit \
+                    code: 0xc00000fd, STATUS_STACK_OVERFLOW)";
+        let report = super::failure_report(&"exit status: 101", &stdout, died);
+        assert!(
+            report.ends_with(&format!("running 3 tests\n..\n\n{died}")),
+            "the report does not end with the last test binary's output and cargo's error:\n\
+             {report}"
+        );
+        assert!(
+            report.lines().count() <= head + tail + 1 + 1 + died.lines().count(),
+            "standard output is not bounded:\n{report}"
+        );
+    }
+
+    /// A failing test's own lines are reported whole up to [`super::TEST_LINES`];
+    /// past that, their first and their last — its panic among those — with how
+    /// many were left out between.
+    #[test]
+    fn a_failing_test_s_own_lines_are_kept_whole_up_to_a_limit() {
+        let (head, tail) = super::TEST_LINES;
+        // Its own lines: its heading, what it wrote, its panic's two and a
+        // blank line.
+        for wrote in [head + tail - 4, head + tail + 1000] {
+            let mut stdout = String::from("failures:\n\n---- tests::talkative stdout ----\n");
+            for line in 0..wrote {
+                let _ = writeln!(stdout, "line {line} of what the test wrote");
+            }
+            stdout.push_str(
+                "thread 'tests::talkative' panicked at src/main.rs:1:1:\nwhat went wrong\n\n\
+                 failures:\n    tests::talkative\n\ntest result: FAILED. 0 passed; 1 failed; \
+                 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
+            );
+            let report = super::failure_report(&"exit status: 101", &stdout, CARGO_SAID);
+            let left_out = (wrote + 4).saturating_sub(head + tail);
+            // The first line of what it wrote that the report keeps from its
+            // end: the panic's two and the blank line are the last three.
+            let resumes = if left_out == 0 { 0 } else { wrote - (tail - 3) };
+            for line in 0..wrote {
+                let kept = line < head - 1 || line >= resumes;
+                assert_eq!(
+                    report.contains(&format!("\nline {line} of what the test wrote\n")),
+                    kept,
+                    "of {wrote} lines the test wrote, line {line} is kept: {kept}"
+                );
+            }
+            assert_eq!(
+                report.contains(&format!("\n[{left_out} line(s) left out]\n")),
+                left_out > 0,
+                "of {wrote} lines, {left_out} left out"
+            );
+            assert!(
+                report.contains(
+                    "panicked at src/main.rs:1:1:\nwhat went wrong\n\nfailures:\n    \
+                     tests::talkative\n"
+                ),
+                "the report leaves out the panic or the test's name:\n{report}"
+            );
+        }
+    }
+
+    /// Past [`super::FAILURES_LINES`] of failing tests' own lines, the rest of
+    /// the failing tests' lines are left out, and said to be; and every
+    /// failing test is still named, in the harness's list after them.
+    #[test]
+    fn every_failing_test_is_named_past_the_lines_the_report_keeps() {
+        // Fifty lines of each test's own: its heading, what it wrote, its
+        // panic and a blank line.
+        let names: Vec<String> = (0..40).map(|n| format!("tests::failing_{n:02}")).collect();
+        let mut stdout = String::from("failures:\n\n");
+        for name in &names {
+            let _ = writeln!(stdout, "---- {name} stdout ----");
+            for line in 0..47 {
+                let _ = writeln!(stdout, "line {line} of what {name} wrote");
+            }
+            let _ = writeln!(stdout, "thread '{name}' panicked at src/main.rs:1:1:\n");
+        }
+        stdout.push_str("failures:\n");
+        for name in &names {
+            let _ = writeln!(stdout, "    {name}");
+        }
+        stdout.push_str("\ntest result: FAILED. 0 passed; 40 failed; 0 ignored; 0 measured\n");
+        let report = super::failure_report(&"exit status: 101", &stdout, CARGO_SAID);
+        let shown = super::FAILURES_LINES / 50;
+        for (index, name) in names.iter().enumerate() {
+            assert!(
+                report.contains(&format!("\n    {name}\n")),
+                "the report does not name {name}"
+            );
+            assert_eq!(
+                report.contains(&format!("thread '{name}' panicked")),
+                index < shown,
+                "the {index}th failing test's lines kept: {}",
+                index < shown
+            );
+        }
+        assert!(
+            report.contains(&format!(
+                "\n[the lines of {} more failing test(s) left out; each is named below]\n",
+                names.len() - shown
+            )),
+            "the report does not say it left failing tests' lines out:\n{report}"
+        );
     }
 
     /// Every directory a test in this repository writes in is a scratch of
