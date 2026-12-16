@@ -40,6 +40,9 @@ wasm-bindgen-cli-support.workspace = true
 
 [dev-dependencies]
 noctua-scratch.workspace = true
+# Only to read the manifests whose dependencies `AGENTS.md` records, as cargo
+# reads them.
+toml.workspace = true
 
 [lints]
 workspace = true

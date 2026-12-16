@@ -1074,4 +1074,118 @@ test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; 
             );
         }
     }
+
+    /// Every crate this workspace depends on but its own has a row in the
+    /// table under "Dependencies" in `AGENTS.md`, which says why it is there,
+    /// and every row is of a crate the workspace depends on: that table is the
+    /// record of each dependency, and adding to it is the conversation with
+    /// the developer (`NOCTUA.md §2.3`). And every member asks for each of its
+    /// dependencies of `[workspace.dependencies]`, so none is past the table.
+    /// This found `same-file`, added for the sweep with no row.
+    #[test]
+    fn every_dependency_has_a_row_in_agents_md_and_every_row_a_dependency() {
+        use std::collections::BTreeSet;
+        let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
+        let manifest = |path: &std::path::Path| -> toml::Table {
+            std::fs::read_to_string(path)
+                .expect("a manifest")
+                .parse()
+                .expect("a manifest cargo reads")
+        };
+        let workspace = manifest(&root.join("Cargo.toml"));
+        let workspace = workspace
+            .get("workspace")
+            .and_then(toml::Value::as_table)
+            .expect("the workspace's table");
+        let depended: BTreeSet<&str> = workspace
+            .get("dependencies")
+            .and_then(toml::Value::as_table)
+            .expect("`[workspace.dependencies]`")
+            .iter()
+            .filter(|(_, how)| how.get("path").is_none())
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert!(
+            depended.len() >= 10,
+            "{depended:?} read as the workspace's dependencies, which are not this workspace's"
+        );
+
+        let mut members = Vec::new();
+        for pattern in workspace
+            .get("members")
+            .and_then(toml::Value::as_array)
+            .expect("the workspace's members")
+        {
+            let pattern = pattern.as_str().expect("a member's path");
+            match pattern.strip_suffix("/*") {
+                Some(parent) => members.extend(
+                    std::fs::read_dir(root.join(parent))
+                        .expect("the members' directory")
+                        .map(|entry| entry.expect("listed").path())
+                        .filter(|member| member.join("Cargo.toml").is_file()),
+                ),
+                None => members.push(root.join(pattern)),
+            }
+        }
+        assert!(
+            members.len() >= 10,
+            "{members:?} read as the workspace's members, which are not this workspace's"
+        );
+        let mut past = Vec::new();
+        for member in &members {
+            let its = manifest(&member.join("Cargo.toml"));
+            let targets = its
+                .get("target")
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flatten()
+                .filter_map(|(cfg, kinds)| Some((format!("target.'{cfg}'."), kinds.as_table()?)));
+            for (under, kinds) in std::iter::once((String::new(), &its)).chain(targets) {
+                for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    for (name, how) in kinds
+                        .get(kind)
+                        .and_then(toml::Value::as_table)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if how.get("workspace").and_then(toml::Value::as_bool) != Some(true) {
+                            past.push(format!(
+                                "{}: `{name}` in [{under}{kind}]",
+                                member.strip_prefix(root).unwrap_or(member).display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            past.is_empty(),
+            "a member asks for a dependency past `[workspace.dependencies]`, so past the table in \
+             AGENTS.md: {past:?}"
+        );
+
+        let agents = std::fs::read_to_string(root.join("AGENTS.md")).expect("AGENTS.md");
+        let section = agents
+            .split("\n## Dependencies\n")
+            .nth(1)
+            .expect("AGENTS.md has a section \"Dependencies\"");
+        let section = section.split("\n## ").next().unwrap_or_default();
+        // A row's first cell names its crates, each between backticks.
+        let recorded: BTreeSet<&str> = section
+            .lines()
+            .filter_map(|row| row.strip_prefix('|')?.split('|').next())
+            .flat_map(|cell| cell.split('`').skip(1).step_by(2))
+            .collect();
+        let unrecorded: Vec<&&str> = depended.difference(&recorded).collect();
+        assert!(
+            unrecorded.is_empty(),
+            "AGENTS.md says nowhere why the workspace depends on {unrecorded:?}: add a row to its \
+             table under \"Dependencies\", after the conversation `NOCTUA.md §2.3` asks for"
+        );
+        let unused: Vec<&&str> = recorded.difference(&depended).collect();
+        assert!(
+            unused.is_empty(),
+            "AGENTS.md records why the workspace depends on {unused:?}, and it does not"
+        );
+    }
 }
