@@ -1820,6 +1820,13 @@ mod tests {
     /// crate of its own as the generated crate is, and `consumer`, which runs
     /// over `g` as the example consumer does, its binary's name hyphenated
     /// as `consumer-rust`'s is.
+    ///
+    /// **Its release is stripped**, so `w`'s shared library holds the same
+    /// bytes at every version — measured on Linux — as an output of its DLL
+    /// does on Windows, where the earlier version's release unit of `w` was
+    /// kept beside the one the build used. The case is held past Windows: the
+    /// library is a link of the build's unit's where cargo links, and a copy
+    /// where it copies, as on macOS; and only `w`'s `rlib` names its version.
     fn a_workspace(root: &Path, version: &str) {
         let package = |name: &str| {
             format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2024\"\n")
@@ -1843,7 +1850,7 @@ mod tests {
             &[
                 (
                     "Cargo.toml",
-                    "[workspace]\nmembers = [\"a\", \"b\", \"w\"]\nexclude = [\"g\", \"consumer\"]\nresolver = \"3\"\n",
+                    "[workspace]\nmembers = [\"a\", \"b\", \"w\"]\nexclude = [\"g\", \"consumer\"]\nresolver = \"3\"\n\n[profile.release]\nstrip = true\n",
                 ),
                 ("a/Cargo.toml", &a),
                 (
