@@ -265,8 +265,9 @@ so a build directory grows without bound (the measurement is in the module's hea
 cargo this tool starts goes through one door (`check::cargo_command`), which notes it; after the
 verdict each one that builds is asked again, in its own directory and build directory, with
 `--message-format=json` and nothing else changed, every unit cargo reports is placed in the
-directory it is — an uplifted file by the unit whose output it is a link of, as the system says,
-or where none is, a copy of — and what nothing places is a refusal rather than a guess. One
+directory it is — an uplifted file by the unit whose output it is a link of, told by the length
+and the time a link shares with its file and two compilations do not, or where none is, a copy
+of by its bytes — and what nothing places is a refusal rather than a guess. One
 report is one unit's, so its files are placed in the one unit they are all of: an earlier
 version's output can hold the same bytes as one the build uplifts — a DLL's kept the earlier
 release unit on Windows — and the report's `rlib`, which names its version, says which; two units
@@ -770,7 +771,6 @@ this table to that list both ways: a crate with no row, or a row of no crate, fa
 | `wasm-bindgen`, `wasm-bindgen-cli-support` | the playground's bindings, generated in process so nothing needs installing |
 | `clap`, `anstream`, `anstyle` | `xtask`'s command line and terminal output |
 | `notify`, `notify-debouncer-full`, `tiny_http` | `dev`'s file watcher and local server |
-| `same-file` | the sweep's word on whether an uplifted file is a link of a unit's output, asked as cargo asks it before it uplifts (`link_or_copy`); on Windows that is the volume and file index, which std keeps unstable and `unsafe_code = "forbid"` cannot reach, so there is no in-house version; already in `Cargo.lock` through `walkdir` |
 | `proptest` | property tests |
 
 What this repository publishes depends on nothing: the generated crate has no dependencies, and

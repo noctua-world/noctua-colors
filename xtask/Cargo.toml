@@ -34,7 +34,6 @@ miette = { workspace = true, features = ["fancy"] }
 notify.workspace = true
 serde_json.workspace = true
 notify-debouncer-full.workspace = true
-same-file.workspace = true
 tiny_http.workspace = true
 wasm-bindgen-cli-support.workspace = true
 

@@ -1081,7 +1081,6 @@ test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; 
     /// record of each dependency, and adding to it is the conversation with
     /// the developer (`NOCTUA.md §2.3`). And every member asks for each of its
     /// dependencies of `[workspace.dependencies]`, so none is past the table.
-    /// This found `same-file`, added for the sweep with no row.
     #[test]
     fn every_dependency_has_a_row_in_agents_md_and_every_row_a_dependency() {
         use std::collections::BTreeSet;
