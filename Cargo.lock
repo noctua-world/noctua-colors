@@ -1515,7 +1515,6 @@ dependencies = [
  "notify-debouncer-full",
  "serde_json",
  "tiny_http",
- "toml",
  "wasm-bindgen-cli-support",
 ]
 

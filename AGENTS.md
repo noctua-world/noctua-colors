@@ -757,14 +757,14 @@ Rust source.
 ## Dependencies
 
 Each third-party crate has one job, and adding another is a conversation with the developer
-first (`NOCTUA.md §2.3`). Versions live in `Cargo.toml`, pinned by `Cargo.lock`. Every member
-asks for its dependencies of `[workspace.dependencies]`, and a test in `xtask/src/check.rs` holds
-this table to that list both ways: a crate with no row, or a row of no crate, fails `check`.
+first (`NOCTUA.md §2.3`). Versions live in `Cargo.toml`, pinned by `Cargo.lock`. A test in
+`xtask/src/check.rs` holds this table to the crates the members depend on, as `cargo metadata`
+lists them, both ways: a crate with no row, or a row of no crate, fails `check`.
 
 | Crate | For |
 |---|---|
 | `indexmap` | maps whose insertion order is the contract (invariant 4) |
-| `serde`, `serde_json`, `toml` | reading the spec and writing JSON; `preserve_order` keeps authored order; `xtask`'s tests read the manifests with `toml`, to hold this table to them |
+| `serde`, `serde_json`, `toml` | reading the spec and writing JSON; `preserve_order` keeps authored order |
 | `blake3` | the content hashes in `system/MANIFEST.json` and `system/json/axes.json` |
 | `thiserror`, `miette` | library error types; span-pointing diagnostics at the CLI edge |
 | `maud` | the site's HTML (`noctua-docs`) |
